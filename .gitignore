@@ -1,0 +1,5 @@
+dist/
+__pycache__/
+usage-cache*.json
+*.tmp
+*.bak
