@@ -9,7 +9,7 @@ from . import fsutil, paths
 class Project:
     root: str
     name: str
-    bot_token: str
+    bot_token: str = field(repr=False)
     chat_id: "int | None"
 
 

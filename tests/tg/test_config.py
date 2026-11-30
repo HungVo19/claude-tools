@@ -14,6 +14,14 @@ class ConfigTests(unittest.TestCase):
             self.assertEqual(config.load(), config.Config(None, {}))
             (d / "projects.json").write_text('{"projects": 5}', encoding="utf-8")
             self.assertEqual(config.load(), config.Config(None, {}))
+            for raw in (b"{bad", b"[]", bytes([0xFF, 0xFE, 0x00]) + b"bad", b'{"projects": []}'):
+                (d / "projects.json").write_bytes(raw)
+                self.assertEqual(config.load(), config.Config(None, {}), raw)
+
+    def test_repr_hides_token(self):
+        proj = config.Project("C:/p", "p", "tok", 9)
+        self.assertNotIn("tok", repr(proj))
+        self.assertNotIn("tok", repr(config.Config(5, {"C:/p": proj})))
 
     def test_bad_entries_skipped(self):
         with temp_data_dir() as d:
