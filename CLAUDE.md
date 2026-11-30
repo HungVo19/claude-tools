@@ -9,7 +9,7 @@ Four Claude Code add-ons (`notify/`, `statusline/`, `switch/`, `telegram/`) plus
 - **The installer must stay safe to re-run.** It recognises its own settings entries by path markers (`NOTIFY_MARKERS`, `STATUSLINE_MARKERS`, `TELEGRAM_MARKERS`): every run removes matching entries, then adds them again, and leaves everything else alone. `is_ours` checks `command` and every `args` item, since telegram hooks use exec form (`command` is the interpreter, `args` is `[abs hook.py]`). If you change an install path or command, update the markers so old entries still get replaced rather than duplicated. Plugin registration (`claude plugin marketplace add` / `install`) runs through the CLI after the settings edits; it lands with the monitor. `--uninstall` keeps `~/.claude-tools/telegram-data/` unless `--purge` is given.
 - **Config dirs:** `~/.claude`, `$CLAUDE_CONFIG_DIR`, and every dir under `~/.claude-swap-backup/sessions/`. Each changed `settings.json` gets a `settings.json.bak` first, but only the first write of a run creates it.
 - **Hooks must never block or fail a session.** Always exit 0, swallow errors, and stay well within the 15 s hook timeout.
-- **Waiter hooks are the one exception to the 15 s limit.** Waiter hooks (the Telegram `PermissionRequest` hook) are the one exception to the 15 s limit. They must set an explicit `timeout`, enforce a shorter internal deadline, emit no decision on any error, never set `onFailure: "block"`, and still exit 0.
+- **Waiter hooks.** Waiter hooks (the Telegram `PermissionRequest` hook) are the one exception to the 15 s limit. They must set an explicit `timeout`, enforce a shorter internal deadline, emit no decision on any error, never set `onFailure: "block"`, and still exit 0.
 - **Monitor rules.** No busy loops, socket timeouts everywhere, nothing on stdout except delivery lines, never print exceptions, exit when the parent `claude` process is gone.
 - **Line endings** are pinned in `.gitattributes`: `.sh`/`.py` use LF (a CRLF `install.sh` breaks on macOS/Linux), `.bat`/`.ps1` use CRLF.
 - Never commit `usage-cache.json`, `backup.json`, `.credentials.json`, `projects.json`, `telegram-data/`, `*.env` or anything else holding tokens or account data.
@@ -24,7 +24,12 @@ USERPROFILE="$T" HOME="$T" CLAUDE_CONFIG_DIR= CT_SKIP_REGISTRY=1 python install.
 USERPROFILE="$T" HOME="$T" CLAUDE_CONFIG_DIR= CT_SKIP_REGISTRY=1 python install.py --uninstall --no-path
 ```
 
-Check: a second `--all` reports "no change" everywhere, and unrelated hooks survive both install and uninstall. `--no-path` keeps the test from editing the real user PATH, and it covers the `tg` shim too. `CT_SKIP_REGISTRY=1` makes the `claude-focus:` registry writes no-ops, so the real key isn't repointed at the test home. Also check: `projects.json` and the plugin survive a re-install; uninstall leaves no hook, marketplace or plugin entries and keeps `telegram-data/`.
+Check: a second `--all` reports "no change" everywhere, and unrelated hooks survive both install and uninstall. `--no-path` keeps the test from editing the real user PATH, and it covers the `tg` shim too. `CT_SKIP_REGISTRY=1` makes the `claude-focus:` registry writes no-ops, so the real key isn't repointed at the test home.
+
+Also check:
+
+- `projects.json` and the plugin survive a re-install.
+- Uninstall leaves no hook, marketplace or plugin entries, and keeps `telegram-data/`.
 
 Run the unit tests (standard library only) with:
 
