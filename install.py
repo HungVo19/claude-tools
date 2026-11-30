@@ -268,6 +268,9 @@ def add_shim(name: str, body: str, add_path: bool) -> None:
         link, target = UNIX_BIN / name, Path(body)
         link.parent.mkdir(parents=True, exist_ok=True)
         if link.is_symlink() or link.exists():
+            if not _our_link(link):  # the user's own command of that name: never replace it
+                print(f"  ! {link} already exists and isn't ours; left it alone (run {target} directly)")
+                return
             link.unlink()
         link.symlink_to(target)
         print(f"  + {link} -> {target}")
@@ -287,8 +290,22 @@ def remove_shim(name: str, touch_path: bool) -> None:
                        "'  - removed ' + $d + ' from your PATH' }")
     else:
         link = UNIX_BIN / name
-        if link.is_symlink():
+        if _our_link(link):
             link.unlink()
+
+
+def _our_link(link: Path) -> bool:
+    """True when link is a symlink pointing into ~/.claude-tools (a shim we made)."""
+    if not link.is_symlink():
+        return False
+    try:
+        target = Path(os.readlink(link))
+    except OSError:
+        return False
+    if not target.is_absolute():
+        target = link.parent / target
+    t, d = (os.path.normcase(os.path.abspath(x)) for x in (target, DEST))
+    return t.startswith(d.rstrip(os.sep) + os.sep)
 
 
 def cmd_shim(tool: str, script: str) -> str:
@@ -367,13 +384,38 @@ def _bash_dq(text: str) -> str:
     return text
 
 
-def fill_monitor_template(code: Path) -> None:
-    """Point the installed plugin's monitor at the installed monitor.py (the repo copy keeps the {{...}} template)."""
-    path = code / "marketplace" / PLUGIN / "monitors" / "monitors.json"
+LAUNCHER = "run-monitor.sh"  # next to monitor.py; rewritten by every install
+
+
+def launcher_text(code: Path) -> str:
     python, monitor = _bash_dq(real_python()), _bash_dq((code / "monitor.py").as_posix())
+    return ("#!/bin/sh\n# Written by install.py on every install: which Python runs the Telegram monitor.\n"
+            f'exec "{python}" "{monitor}"\n')
+
+
+def write_monitor_launcher(code: Path, old: str | None) -> bool:
+    """Write code/run-monitor.sh (LF), which the plugin's monitor runs under Git Bash. Claude Code
+    caches the plugin, so the Python path lives here, not in monitors.json. Prints only when the
+    content differs from `old` (the previous install's). True when it changed."""
+    text = launcher_text(code)
+    path = code / LAUNCHER
+    path.write_text(text, encoding="utf-8", newline="\n")
+    if not WINDOWS:
+        path.chmod(path.stat().st_mode | stat.S_IXUSR)
+    if text == old:
+        return False
+    print(f"  + {path}")
+    return True
+
+
+def fill_monitor_template(code: Path) -> None:
+    """Point the installed plugin's monitor at the installed launcher (the repo copy keeps the {{...}} template).
+    The command holds no Python path, so a cached copy of the plugin never goes stale."""
+    path = code / "marketplace" / PLUGIN / "monitors" / "monitors.json"
+    launcher = _bash_dq((code / LAUNCHER).as_posix())
     monitors = json.loads(path.read_text(encoding="utf-8"))
     for m in monitors:
-        m["command"] = m["command"].replace("{{PYTHON}}", python).replace("{{MONITOR}}", monitor)
+        m["command"] = m["command"].replace("{{LAUNCHER}}", launcher)
     path.write_text(json.dumps(monitors, indent=2) + "\n", encoding="utf-8")
 
 
@@ -449,8 +491,18 @@ def _same_path(a: str, b: Path) -> bool:
     return os.path.normcase(os.path.normpath(a)) == os.path.normcase(os.path.normpath(str(b)))
 
 
+def plugin_version() -> str | None:
+    try:
+        data = json.loads((REPO / "telegram" / "marketplace" / PLUGIN / ".claude-plugin" / "plugin.json")
+                          .read_text(encoding="utf-8"))
+        return data.get("version")
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
 def register_plugin(config_dir: Path) -> None:
-    """Add the ct-local marketplace and install tg-bridge in config_dir, unless already installed and enabled."""
+    """Add the ct-local marketplace and install tg-bridge in config_dir, unless already installed and enabled.
+    An enabled copy of an older version (1.0.0 baked the Python path into its cached monitors.json) is updated."""
     exe = _claude()
     if not exe:
         return
@@ -459,7 +511,13 @@ def register_plugin(config_dir: Path) -> None:
         plugins = _json_list(_cli_ok(exe, config_dir, "plugin", "list", "--json"))
         ours = [p for p in plugins if isinstance(p, dict) and p.get("id") == PLUGIN_ID
                 and p.get("scope", "user") == "user"]
-        if any(p.get("enabled") is True for p in ours):
+        enabled = [p for p in ours if p.get("enabled") is True]
+        if enabled:
+            ver = plugin_version()
+            if ver and any(isinstance(p.get("version"), str) and p["version"] != ver for p in enabled):
+                _cli_ok(exe, config_dir, "plugin", "marketplace", "update", MARKETPLACE)
+                _cli_ok(exe, config_dir, "plugin", "update", "--scope", "user", PLUGIN_ID)
+                print(f"  + plugin {PLUGIN} updated to {ver} in {config_dir}")
             return
         if ours:  # installed but disabled: enable it, no add/install
             _cli_ok(exe, config_dir, "plugin", "enable", "--scope", "user", PLUGIN_ID)
@@ -502,10 +560,15 @@ def unregister_plugin(config_dir: Path) -> None:
 
 def install_telegram(add_path: bool) -> None:
     code = DEST / "telegram"
+    try:
+        old_launcher = (code / LAUNCHER).read_text(encoding="utf-8")
+    except (OSError, ValueError):
+        old_launcher = None
     shutil.rmtree(code, ignore_errors=True)  # code only; user data lives in telegram-data
     shutil.copytree(REPO / "telegram", code, dirs_exist_ok=True,
                     ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.env", "projects.json", "backup.json",
                                                 ".credentials.json", "telegram-data"))
+    write_monitor_launcher(code, old_launcher)
     fill_monitor_template(code)
     ensure_data_dir()
     if not WINDOWS:
@@ -579,6 +642,9 @@ def main() -> None:
             sys.exit("Invalid selection")
 
     for tool in dict.fromkeys(tools):
+        if tool == "telegram" and not uninstall and not WINDOWS:
+            print("\ntelegram: Windows only for now (see telegram/README.md); skipped")
+            continue
         print(f"\n{'Uninstalling' if uninstall else 'Installing'} {tool}")
         if uninstall:
             if tool == "switch":

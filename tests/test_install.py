@@ -332,25 +332,16 @@ class PluginTest(unittest.TestCase):
         mon_dir.mkdir(parents=True)
         (mon_dir / "monitors.json").write_bytes(
             (REPO / "telegram" / "marketplace" / "tg-bridge" / "monitors" / "monitors.json").read_bytes())
-        marker = self.home / "ran.txt"
-        (code / "monitor.py").write_text(
-            f"import sys; open({str(marker)!r}, 'w').write(__file__)", encoding="utf-8")
-        with self.mock.patch.object(self.install, "real_python", lambda: "C:/Py 3/python.exe"):
+        with self.mock.patch.object(self.install, "real_python", lambda: 'C:/Py "3"/$x/python.exe'), \
+                __import__("contextlib").redirect_stdout(__import__("io").StringIO()):
+            self.install.write_monitor_launcher(code, None)
             self.install.fill_monitor_template(code)
         [mon] = json.loads((mon_dir / "monitors.json").read_text(encoding="utf-8"))
         esc = code.as_posix().replace("$", "\\$").replace("`", "\\`")
-        self.assertEqual(mon["command"], f'"C:/Py 3/python.exe" "{esc}/monitor.py"')
-        bash = __import__("shutil").which("bash")
-        if not bash or "system32" in bash.lower():
-            return  # no Git Bash (WSL's bash can't run a Windows python path)
-        with self.mock.patch.object(self.install, "real_python", lambda: Path(sys.executable).as_posix()):
-            (mon_dir / "monitors.json").write_bytes(
-                (REPO / "telegram" / "marketplace" / "tg-bridge" / "monitors" / "monitors.json").read_bytes())
-            self.install.fill_monitor_template(code)
-        [mon] = json.loads((mon_dir / "monitors.json").read_text(encoding="utf-8"))
-        r = subprocess.run([bash, "-c", mon["command"]], capture_output=True, text=True, timeout=60)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(Path(marker.read_text()), code / "monitor.py")
+        self.assertEqual(mon["command"], f'bash "{esc}/run-monitor.sh"')
+        self.assertIn(f'exec "C:/Py \\"3\\"/\\$x/python.exe" "{esc}/monitor.py"\n',
+                      (code / "run-monitor.sh").read_text(encoding="utf-8"))
+        # test_monitor_launcher_runs_under_bash runs it for real under Git Bash
 
     def test_register_plugin_env_per_config_dir(self):
         cli = FakeCli()
@@ -458,15 +449,149 @@ class PluginTest(unittest.TestCase):
         self.assertNotIn("{{", text)
         [mon] = json.loads(text)
         self.assertEqual(mon["name"], "telegram")
-        monitor = (self.home / ".claude-tools" / "telegram" / "monitor.py").as_posix()
-        self.assertIn(f'"{monitor}"', mon["command"])
-        self.assertTrue(mon["command"].startswith('"' + self.install.real_python() + '" '))
+        code = self.home / ".claude-tools" / "telegram"
+        self.assertEqual(mon["command"], f'bash "{(code / "run-monitor.sh").as_posix()}"')
         self.assertNotIn("\\", mon["command"])
+        launcher = (code / "run-monitor.sh").read_bytes().decode("utf-8")
+        self.assertNotIn("\r", launcher)
+        self.assertIn(f'exec "{self.install.real_python()}" "{(code / "monitor.py").as_posix()}"\n', launcher)
         self.assertTrue((mp / ".claude-plugin" / "marketplace.json").exists())
         self.assertTrue((mp / "tg-bridge" / ".claude-plugin" / "plugin.json").exists())
         repo = (REPO / "telegram" / "marketplace" / "tg-bridge" / "monitors" / "monitors.json").read_text(encoding="utf-8")
-        self.assertIn("{{PYTHON}}", repo)
-        self.assertIn("{{MONITOR}}", repo)
+        self.assertIn("{{LAUNCHER}}", repo)
+        self.assertNotIn("PYTHON", repo)
+
+    def _install_tg(self, python, plugins=None):
+        if plugins is None:
+            plugins = [{"id": PLUGIN_ID, "scope": "user", "enabled": True}]
+        cli = FakeCli(plugins=plugins)
+        out = __import__("io").StringIO()
+        with self.patched(cli), self.mock.patch.object(self.install, "config_dirs", lambda: [self.claude]), \
+                self.mock.patch.object(self.install, "ensure_data_dir", lambda: None), \
+                self.mock.patch.object(self.install, "real_python", lambda: python), \
+                self.mock.patch.object(self.install, "_BACKED_UP", set()), \
+                __import__("contextlib").redirect_stdout(out):
+            self.install.install_telegram(False)
+        return out.getvalue(), cli
+
+    def test_monitor_launcher_rewritten_when_python_changes(self):
+        code = self.home / ".claude-tools" / "telegram"
+        launcher = code / "run-monitor.sh"
+        out1, _ = self._install_tg("C:/Py A/python.exe")
+        body = launcher.read_bytes()
+        self.assertNotIn(b"\r", body)
+        self.assertIn(f'exec "C:/Py A/python.exe" "{(code / "monitor.py").as_posix()}"'.encode(), body)
+        self.assertIn("run-monitor.sh", out1)
+        out2, _ = self._install_tg("C:/Py A/python.exe")
+        self.assertNotIn("run-monitor", out2)  # unchanged: nothing printed for it
+        for line in out2.splitlines():
+            if "settings.json" in line:
+                self.assertIn("(no change)", line)
+        out3, _ = self._install_tg("D:/Py B/python.exe")
+        self.assertIn('exec "D:/Py B/python.exe"', launcher.read_text(encoding="utf-8"))
+        self.assertIn("run-monitor.sh", out3)
+        [mon] = json.loads((code / "marketplace" / "tg-bridge" / "monitors" / "monitors.json")
+                           .read_text(encoding="utf-8"))
+        self.assertNotIn("Py A", mon["command"])
+        self.assertNotIn("Py B", mon["command"])
+        self.assertNotIn("python", mon["command"].lower())
+        self.assertEqual(mon["command"], f'bash "{launcher.as_posix()}"')
+
+    def test_monitor_launcher_runs_under_bash(self):
+        bash = __import__("shutil").which("bash")
+        if not bash or "system32" in bash.lower():
+            self.skipTest("no Git Bash")
+        code = self.home / "we$ird`dir" / "telegram"
+        mon_dir = code / "marketplace" / "tg-bridge" / "monitors"
+        mon_dir.mkdir(parents=True)
+        (mon_dir / "monitors.json").write_bytes(
+            (REPO / "telegram" / "marketplace" / "tg-bridge" / "monitors" / "monitors.json").read_bytes())
+        marker = self.home / "ran.txt"
+        (code / "monitor.py").write_text(
+            f"import sys; open({str(marker)!r}, 'w').write(__file__)", encoding="utf-8")
+        with self.mock.patch.object(self.install, "real_python", lambda: Path(sys.executable).as_posix()), \
+                __import__("contextlib").redirect_stdout(__import__("io").StringIO()):
+            self.install.write_monitor_launcher(code, None)
+            self.install.fill_monitor_template(code)
+        [mon] = json.loads((mon_dir / "monitors.json").read_text(encoding="utf-8"))
+        r = subprocess.run([bash, "-c", mon["command"]], capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(Path(marker.read_text()), code / "monitor.py")
+
+    def test_register_plugin_updates_stale_cached_version(self):
+        ver = json.loads((REPO / "telegram" / "marketplace" / "tg-bridge" / ".claude-plugin" / "plugin.json")
+                         .read_text(encoding="utf-8"))["version"]
+        self.assertNotEqual(ver, "1.0.0")  # bumped: 1.0.0 caches had the python path baked in
+        cli = FakeCli(plugins=[{"id": PLUGIN_ID, "scope": "user", "enabled": True, "version": "1.0.0"}])
+        out = __import__("io").StringIO()
+        with self.patched(cli), __import__("contextlib").redirect_stdout(out):
+            self.install.register_plugin(self.claude)
+        self.assertEqual(cli.verbs(), ["plugin list", "plugin marketplace update", "plugin update"])
+        self.assertIn(PLUGIN_ID, cli.calls[-1][0])
+        self.assertIn("updated", out.getvalue())
+        cli = FakeCli(plugins=[{"id": PLUGIN_ID, "scope": "user", "enabled": True, "version": ver}])
+        with self.patched(cli):
+            self.install.register_plugin(self.claude)
+        self.assertEqual(cli.verbs(), ["plugin list"])
+
+    def _main(self, *argv, windows=False):
+        calls = []
+        rec = {n: (lambda *a, _n=n, **k: calls.append(_n)) for n in (
+            "install_notify", "install_statusline", "install_switch", "install_telegram",
+            "uninstall_notify", "uninstall_statusline", "uninstall_switch", "uninstall_telegram")}
+        out = __import__("io").StringIO()
+        with self.mock.patch.multiple(self.install, WINDOWS=windows, MACOS=False, **rec), \
+                self.mock.patch.object(sys, "argv", ["install.py", *argv]), \
+                self.mock.patch.object(sys, "platform", "win32" if windows else "linux"), \
+                __import__("contextlib").redirect_stdout(out):
+            self.install.main()
+        return calls, out.getvalue()
+
+    def test_telegram_skipped_off_windows(self):
+        line = "telegram: Windows only for now (see telegram/README.md); skipped"
+        calls, out = self._main("--all")
+        self.assertNotIn("install_telegram", calls)
+        self.assertIn("install_notify", calls)
+        self.assertEqual(out.count(line), 1)
+        self.assertNotIn("Installing telegram", out)
+        calls, out = self._main("telegram")
+        self.assertEqual(calls, [])
+        self.assertIn(line, out)
+        calls, out = self._main("--uninstall", "telegram")
+        self.assertEqual(calls, ["uninstall_telegram"])
+        calls, out = self._main("--all", windows=True)
+        self.assertIn("install_telegram", calls)
+        self.assertNotIn("skipped", out)
+
+    def test_unix_shim_never_replaces_foreign_file(self):
+        bin_dir = self.home / ".local" / "bin"
+        bin_dir.mkdir(parents=True)
+        own = bin_dir / "tg"
+        own.write_text("#!/bin/sh\necho mine\n", encoding="utf-8")
+        target = self.home / ".claude-tools" / "telegram" / "tg.py"
+        out = __import__("io").StringIO()
+        with self.mock.patch.object(self.install, "WINDOWS", False), __import__("contextlib").redirect_stdout(out):
+            self.install.add_shim("tg", str(target), False)
+            self.install.remove_shim("tg", False)
+        self.assertEqual(own.read_text(encoding="utf-8"), "#!/bin/sh\necho mine\n")
+        self.assertIn("!", out.getvalue())
+        self.assertIn(str(own), out.getvalue())
+        own.unlink()
+        try:
+            own.symlink_to(self.home / "elsewhere" / "tg")
+        except OSError:
+            self.skipTest("no symlink rights")
+        with self.mock.patch.object(self.install, "WINDOWS", False), \
+                __import__("contextlib").redirect_stdout(__import__("io").StringIO()):
+            self.install.add_shim("tg", str(target), False)
+            self.install.remove_shim("tg", False)
+        self.assertEqual(Path(os.readlink(own)), self.home / "elsewhere" / "tg")
+        own.unlink()
+        own.symlink_to(self.home / ".claude-tools" / "old" / "tg.py")  # ours: replaced
+        with self.mock.patch.object(self.install, "WINDOWS", False), \
+                __import__("contextlib").redirect_stdout(__import__("io").StringIO()):
+            self.install.add_shim("tg", str(target), False)
+        self.assertEqual(Path(os.readlink(own)), target)
 
     @unittest.skipUnless(os.environ.get("CT_RUN_CLI_TESTS") == "1", "runs the real claude CLI (validate only)")
     def test_installed_marketplace_validates(self):
@@ -513,17 +638,23 @@ class SidAndZipTest(unittest.TestCase):
                 run.assert_not_called()
 
     def test_zip_skips_plain_dotenv(self):
+        import importlib
         import zipfile
-        env_file = REPO / "telegram" / ".env"
-        self.assertFalse(env_file.exists())
-        env_file.write_text("X=1")
-        try:
-            subprocess.run([sys.executable, str(REPO / "build_zip.py")], capture_output=True, check=True, timeout=60)
-            names = zipfile.ZipFile(REPO / "dist" / "claude-tools.zip").namelist()
-        finally:
-            env_file.unlink()
-        self.assertFalse([n for n in names if n.endswith(".env")])
-        self.assertTrue([n for n in names if n.endswith("install.py")])
+        src = (REPO / "build_zip.py").read_text(encoding="utf-8")
+        if "__main__" not in src:  # importing it would build into the repo's dist/
+            self.fail("build_zip.py builds on import; it needs build(out, root)")
+        build_zip = importlib.import_module("build_zip")
+        with tempfile.TemporaryDirectory() as td:
+            root, out = Path(td) / "repo", Path(td) / "out" / "x.zip"
+            (root / "telegram" / "__pycache__").mkdir(parents=True)
+            (root / "install.py").write_text("# i", encoding="utf-8")
+            (root / "telegram" / "tg.py").write_text("# t", encoding="utf-8")
+            for name in (".env", "bot.env", "projects.json", "__pycache__/x.pyc"):
+                (root / "telegram" / name).write_text("X=1", encoding="utf-8")
+            with __import__("contextlib").redirect_stdout(__import__("io").StringIO()):
+                build_zip.build(out=out, root=root)
+            names = zipfile.ZipFile(out).namelist()
+        self.assertEqual(sorted(names), ["claude-tools/install.py", "claude-tools/telegram/tg.py"])
 
 
 if __name__ == "__main__":
