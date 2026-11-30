@@ -24,6 +24,13 @@ def _unlink(p):
         pass
 
 
+def _bad(*ids):
+    for i in ids:
+        if not isinstance(i, str) or not i or "/" in i or "\\" in i or ".." in i:
+            return True
+    return False
+
+
 def _mtime(p):
     try:
         return p.stat().st_mtime
@@ -51,12 +58,18 @@ class ProjectState:
 
     # sessions
     def put_session(self, info):
+        if _bad(info.get("session_id")):
+            return
         fsutil.atomic_write_json(self.dir / "sessions" / (info["session_id"] + ".json"), info)
 
     def get_session(self, sid):
+        if _bad(sid):
+            return None
         return fsutil.read_json(self.dir / "sessions" / (sid + ".json"))
 
     def remove_session(self, sid):
+        if _bad(sid):
+            return
         _unlink(self.dir / "sessions" / (sid + ".json"))
 
     def live_sessions(self):
@@ -71,7 +84,7 @@ class ProjectState:
 
     def migrate_session(self, old, new):
         o = self.get_session(old)
-        if o is None or old == new:
+        if o is None or old == new or _bad(new):
             return
         n = self.get_session(new) or {}
         merged = dict(o)
@@ -81,14 +94,25 @@ class ProjectState:
         self.put_session(merged)
         self._move_files(self._glob("held/" + old, "*.txt"), self.dir / "held" / new)
         for c in self._cards():
-            if c.get("session_id") == old:
+            if c.get("session_id") == old and not self._closed(c["card_id"]):
                 c["session_id"] = new
                 fsutil.atomic_write_json(self.dir / "cards" / (c["card_id"] + ".json"), c)
         self.remove_session(old)
 
     # cards
+    def _closed(self, card_id):
+        return (self.dir / "closed" / card_id).exists()
+
     def _cards(self):
-        return [c for c in self._dicts("cards") if "card_id" in c]
+        out = []
+        for c in self._dicts("cards"):
+            cid = c.get("card_id")
+            if _bad(cid):
+                continue
+            if self._closed(cid):  # the marker is the source of truth
+                c["status"] = "closed"
+            out.append(c)
+        return out
 
     def add_card(self, card):
         cid = secrets.token_hex(6)
@@ -97,7 +121,12 @@ class ProjectState:
         return cid
 
     def get_card(self, card_id):
-        return fsutil.read_json(self.dir / "cards" / (card_id + ".json"))
+        if _bad(card_id):
+            return None
+        c = fsutil.read_json(self.dir / "cards" / (card_id + ".json"))
+        if isinstance(c, dict) and self._closed(card_id):
+            c["status"] = "closed"
+        return c
 
     def open_cards(self, session_id, main_only=False):
         return [c for c in self._cards()
@@ -105,6 +134,8 @@ class ProjectState:
                 and not (main_only and c.get("agent_id"))]
 
     def close_card(self, card_id, outcome):
+        if _bad(card_id):
+            return False
         if not fsutil.create_exclusive(self.dir / "closed" / card_id, b""):
             return False
         c = self.get_card(card_id)
@@ -115,18 +146,26 @@ class ProjectState:
 
     # answers
     def write_claim(self, card_id, answer):
+        if _bad(card_id):
+            return False
         return fsutil.create_exclusive(self.dir / "claimed" / (card_id + ".json"),
                                        json.dumps(answer).encode("utf-8"))
 
     def read_claim(self, card_id):
+        if _bad(card_id):
+            return None
         return fsutil.read_json(self.dir / "claimed" / (card_id + ".json"))
 
     # text
     def deliver(self, sid, update_id, text):
+        if _bad(sid):
+            return False
         return fsutil.create_exclusive(self.dir / "inbox" / sid / _uname(update_id, ".txt"),
                                        text.encode("utf-8"))
 
     def hold(self, sid, update_id, text):
+        if _bad(sid):
+            return False
         return fsutil.create_exclusive(self.dir / "held" / sid / _uname(update_id, ".txt"),
                                        text.encode("utf-8"))
 
@@ -148,19 +187,32 @@ class ProjectState:
         return n
 
     def release_held(self, sid):
+        if _bad(sid):
+            return 0
         return self._move_files(self._glob("held/" + sid, "*.txt"), self.dir / "inbox" / sid)
 
     def take_inbox(self, sid):
-        out = []
+        """Texts in update-id order. Also re-adopts files stranded in taken/
+        by a crash (the claimed name keeps the update-id prefix)."""
+        if _bad(sid):
+            return []
+        taken = self.dir / "taken" / sid
+        mine = []
+        for f in self._glob("taken/" + sid, "*.txt.*"):
+            got = fsutil.claim(f, taken)
+            if got is not None:
+                mine.append(got)
         for f in self._glob("inbox/" + sid, "*.txt"):
-            got = fsutil.claim(f, self.dir / "taken" / sid)
-            if got is None:
-                continue
+            got = fsutil.claim(f, taken)
+            if got is not None:
+                mine.append(got)
+        out = []
+        for f in sorted(mine, key=lambda p: p.name):
             try:
-                out.append(got.read_text(encoding="utf-8"))
+                out.append(f.read_text(encoding="utf-8"))
             except OSError:
-                pass
-            _unlink(got)
+                continue  # leave it in taken/ for the next call
+            _unlink(f)
         return out
 
     def add_orphan(self, update_id, msg):
@@ -222,6 +274,11 @@ class ProjectState:
     # maintenance (never touches taken/)
     def prune(self, now):
         cutoff = now - DAY
+        # cards first: a closed card is recognised by its marker, which goes last
+        for c in self._cards():
+            p = self.dir / "cards" / (c["card_id"] + ".json")
+            if c.get("status") == "closed" and _mtime(p) < cutoff:
+                _unlink(p)
         for sub in ("seen", "orphan", "closed"):
             try:
                 entries = list((self.dir / sub).iterdir())
@@ -230,7 +287,3 @@ class ProjectState:
             for p in entries:
                 if p.is_file() and _mtime(p) < cutoff:
                     _unlink(p)
-        for c in self._cards():
-            p = self.dir / "cards" / (c["card_id"] + ".json")
-            if c.get("status") == "closed" and _mtime(p) < cutoff:
-                _unlink(p)

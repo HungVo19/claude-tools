@@ -39,6 +39,14 @@ class FsutilTests(unittest.TestCase):
             self.assertTrue(first.exists())
             self.assertIsNone(second)
 
+    def test_create_exclusive_atomic_no_temp_left(self):
+        with temp_data_dir() as d:
+            p = d / "sub" / "f.txt"
+            self.assertTrue(fsutil.create_exclusive(p, b"data"))
+            self.assertFalse(fsutil.create_exclusive(p, b"other"))
+            self.assertEqual(p.read_bytes(), b"data")
+            self.assertEqual([x.name for x in p.parent.iterdir()], ["f.txt"])
+
 
 if __name__ == "__main__":
     unittest.main()

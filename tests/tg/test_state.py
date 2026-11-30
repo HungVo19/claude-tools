@@ -167,6 +167,76 @@ class StateTests(unittest.TestCase):
             self.assertEqual(s.orphans(), [])
             s.prune(time.time())
 
+    def test_marker_is_source_of_truth_after_crash(self):
+        with temp_data_dir():
+            s = state.ProjectState("p")
+            cid = s.add_card({"session_id": "a"})
+            (s.dir / "closed").mkdir(parents=True)
+            (s.dir / "closed" / cid).write_bytes(b"")  # crash before rewrite
+            self.assertEqual(s.open_cards("a"), [])
+            self.assertEqual(s.get_card(cid)["status"], "closed")
+            self.assertFalse(s.close_card(cid, "x"))
+
+    def test_migrate_does_not_reopen_closed_card(self):
+        with temp_data_dir():
+            s = state.ProjectState("p")
+            s.put_session(sess("old"))
+            cid = s.add_card({"session_id": "old"})
+            (s.dir / "closed").mkdir(parents=True)
+            (s.dir / "closed" / cid).write_bytes(b"")
+            s.migrate_session("old", "new")
+            self.assertEqual(s.open_cards("new"), [])
+            self.assertEqual(s.get_card(cid)["session_id"], "old")
+            self.assertEqual(s.get_card(cid)["status"], "closed")
+
+    def test_take_inbox_readopts_taken(self):
+        with temp_data_dir():
+            s = state.ProjectState("p")
+            t = s.dir / "taken" / "a"
+            t.mkdir(parents=True)
+            (t / "000000000001.txt.deadbeef").write_text("stranded", encoding="utf-8")
+            s.deliver("a", 2, "fresh")
+            self.assertEqual(s.take_inbox("a"), ["stranded", "fresh"])
+            self.assertEqual(list(t.iterdir()), [])
+
+    def test_take_inbox_read_error_keeps_file(self):
+        with temp_data_dir():
+            s = state.ProjectState("p")
+            s.deliver("a", 1, "x")
+            with mock.patch("pathlib.Path.read_text", side_effect=OSError):
+                self.assertEqual(s.take_inbox("a"), [])
+            self.assertEqual(len(list((s.dir / "taken" / "a").iterdir())), 1)
+            self.assertEqual(s.take_inbox("a"), ["x"])
+
+    def test_path_guard(self):
+        with temp_data_dir() as d:
+            s = state.ProjectState("p")
+            for bad in ("../x", "a/b", "a\\b", ".."):
+                self.assertFalse(s.deliver(bad, 1, "t"))
+                self.assertFalse(s.hold(bad, 1, "t"))
+                self.assertFalse(s.close_card(bad, "o"))
+                self.assertFalse(s.write_claim(bad, {}))
+                self.assertIsNone(s.get_session(bad))
+                self.assertEqual(s.take_inbox(bad), [])
+                s.put_session(sess(bad))
+            self.assertFalse((d / "p" / "sessions").exists())
+            self.assertFalse((d / "x.txt").exists())
+
+    def test_prune_keeps_open_cards_and_taken(self):
+        with temp_data_dir():
+            s = state.ProjectState("p")
+            cid = s.add_card({"session_id": "a"})
+            t = s.dir / "taken" / "a"
+            t.mkdir(parents=True)
+            f = t / "000000000001.txt.aa"
+            f.write_text("x")
+            old = time.time() - 5 * 86400
+            os.utime(s.dir / "cards" / (cid + ".json"), (old, old))
+            os.utime(f, (old, old))
+            s.prune(time.time())
+            self.assertEqual(len(s.open_cards("a")), 1)
+            self.assertTrue(f.exists())
+
 
 if __name__ == "__main__":
     unittest.main()
