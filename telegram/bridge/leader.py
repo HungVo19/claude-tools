@@ -110,36 +110,61 @@ def _num(x):
     return x if isinstance(x, (int, float)) and not isinstance(x, bool) else None
 
 
+# Telegram's descriptions for a topic that is already closed, already open, or gone.
+# Anything else (no rights, flood limits, server errors) is retried.
+TOPIC_DONE = ("topic_not_modified", "topic_closed", "message thread not found",
+              "topic_id_invalid", "topic_deleted")
+DEAD_AGAIN_AFTER = 60  # a second "dead" verdict at least this much later ends the session
+
+
+def _desc(e):
+    return str(getattr(e, "description", "") or e).lower()
+
+
 def _topic_error(e):
-    """A 400 about the topic itself: already closed, already open, or gone."""
-    desc = str(getattr(e, "description", "") or e).lower()
-    return getattr(e, "code", None) == 400 and ("topic" in desc or "thread" in desc)
+    """True for an error that means the topic is already closed, open or gone."""
+    return any(d in _desc(e) for d in TOPIC_DONE)
 
 
 def _end_dead_sessions(st, chat_id, now):
-    """A crashed claude never sends SessionEnd: end its session here."""
+    """A crashed claude never sends SessionEnd: end its session here, once it has
+    been seen dead twice, DEAD_AGAIN_AFTER apart (one wrong verdict costs nothing)."""
     for s in st.all_sessions():
         sid, pid, start = s.get("session_id"), s.get("claude_pid"), s.get("claude_start")
-        if not isinstance(sid, str) or start is None or proc.is_alive(pid, start):
+        if not isinstance(sid, str) or start is None:
+            continue
+        seen = _num(s.get("dead_seen_at"))
+        if proc.is_alive(pid, start):
+            if s.get("dead_seen_at") is not None:
+                st.update_session(sid, dead_seen_at=None)
             continue
         cur = st.get_session(sid)  # a resume may have just re-registered it
-        if isinstance(cur, dict) and (cur.get("claude_pid"), cur.get("claude_start")) == (pid, start):
+        if not isinstance(cur, dict) or (cur.get("claude_pid"), cur.get("claude_start")) != (pid, start):
+            continue
+        if seen is None or now < seen:
+            st.update_session(sid, dead_seen_at=now)
+        elif now - seen >= DEAD_AGAIN_AFTER:
             st.end_session(sid, chat_id, now)
 
 
-def _in_use(st, topic):
-    return any(s.get("topic_id") == topic for s in st.all_sessions())
+def _in_use(st, topic, sid):
+    """The topic, or the session that owned it, is live again (or we can't tell)."""
+    return st.topic_in_use(topic) or (isinstance(sid, str) and st.has_session(sid))
 
 
 def _close_ended_topics(st, api, chat_id, now):
-    for rec in st.ended_topics()[:TOPICS_PER_SWEEP]:
+    ready = []
+    for rec in st.ended_topics():
         topic = rec["topic_id"]
-        chat = rec.get("chat_id") if router._int(rec.get("chat_id")) is not None else chat_id
-        if _in_use(st, topic):  # resumed meanwhile: it stays open
-            st.drop_ended_topic(topic)
+        if _in_use(st, topic, rec.get("session_id")):  # resumed meanwhile (or can't tell)
+            if now - (_num(rec.get("ended")) or now) >= CLOSE_GIVE_UP:
+                st.drop_ended_topic(topic)  # (a registration also drops it: reclaim_topic)
             continue
-        if chat is None or (_num(rec.get("retry_at")) or 0) > now:
-            continue
+        rec["_chat"] = rec.get("chat_id") if router._int(rec.get("chat_id")) is not None             else chat_id
+        if rec["_chat"] is not None and (_num(rec.get("retry_at")) or 0) <= now:
+            ready.append(rec)
+    for rec in ready[:TOPICS_PER_SWEEP]:
+        topic, chat = rec["topic_id"], rec.pop("_chat")
         ended = _num(rec.get("ended")) or now
         try:
             if not rec.get("posted"):
@@ -157,7 +182,8 @@ def _close_ended_topics(st, api, chat_id, now):
                 continue
         except Exception:
             continue
-        st.set_closed_topic(topic, session_id=rec.get("session_id"), chat_id=chat, closed_at=now)
+        st.set_closed_topic(topic, session_id=rec.get("session_id"), chat_id=chat, closed_at=now,
+                            claude_pid=rec.get("claude_pid"), claude_start=rec.get("claude_start"))
         st.drop_ended_topic(topic)
 
 
@@ -165,18 +191,23 @@ def _delete_closed_topics(st, api, project, now):
     after = getattr(project, "topic_delete_after_seconds", None)
     if router._int(after) is None or after < 0:
         return  # never delete
-    calls = 0
+    ready = []
     for key, info in st.closed_topics().items():
         topic = router._int(info.get("topic_id")) or _intkey(key)
         closed_at = _num(info.get("closed_at"))
         chat = info.get("chat_id") if router._int(info.get("chat_id")) is not None             else getattr(project, "chat_id", None)
         if info.get("deleted") or info.get("kept") or topic is None or closed_at is None                 or chat is None or now - closed_at < after or (_num(info.get("retry_at")) or 0) > now:
             continue
-        if _in_use(st, topic):  # resumed, not yet reopened: never delete a topic in use
+        if _in_use(st, topic, info.get("session_id")):  # resumed, not yet reopened
             continue
-        if calls >= TOPICS_PER_SWEEP:
-            break
-        calls += 1
+        ready.append((topic, chat, closed_at, info))
+    for topic, chat, closed_at, info in ready[:TOPICS_PER_SWEEP]:
+        # deleting is permanent: look again right before it
+        if _in_use(st, topic, info.get("session_id")):
+            continue
+        start = info.get("claude_start")
+        if start is not None and proc.is_alive(info.get("claude_pid"), start):
+            continue
         try:
             api.call("deleteForumTopic", chat_id=chat, message_thread_id=topic)
         except TelegramError as e:

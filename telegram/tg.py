@@ -189,7 +189,9 @@ def cmd_add(argv, api_factory, read_secret, wait_seconds, cwd, out):
         cfg.allowed_user_id = user_id
     project.chat_id = chat_id
     for k in [k for k in cfg.projects if _same(k, root)]:
-        del cfg.projects[k]
+        old = cfg.projects.pop(k)  # re-linking keeps the project's hand-set overrides
+        project.finished_min_seconds = old.finished_min_seconds
+        project.topic_delete_after_seconds = old.topic_delete_after_seconds
     cfg.projects[root] = project
     config.save(cfg)
     print("Paired with %s." % name, file=out)

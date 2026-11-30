@@ -150,20 +150,22 @@ def _title(head, tail):
 
 
 def own_transcript(path):
-    """The resolved path when `path` is a .jsonl file inside an account folder, else None.
-    (A hook payload names it; nothing else is ever read.)"""
+    """The resolved path when `path` is `<account dir>/projects/<folder>/<session id>.jsonl`,
+    else None. (A hook payload names it; nothing else is ever read.) No `..` parts,
+    no symbolic link."""
     if not isinstance(path, str) or not path:
         return None
     try:
-        p = Path(path).resolve()
-        if p.suffix.lower() != ".jsonl" or not p.is_file():
+        raw = Path(path)
+        if ".." in raw.parts or raw.is_symlink():
             return None
+        p = raw.resolve()
+        if p.suffix.lower() != ".jsonl" or not valid_session_id(p.stem) or not p.is_file()                 or p.parent.parent.name.lower() != "projects":
+            return None
+        acct = os.path.normcase(str(p.parent.parent.parent))
         for d in accounts.account_dirs():
-            try:
-                p.relative_to(Path(d).resolve())
+            if os.path.normcase(str(Path(d).resolve())) == acct:
                 return p
-            except ValueError:
-                continue
     except (OSError, RuntimeError, ValueError):
         return None
     return None

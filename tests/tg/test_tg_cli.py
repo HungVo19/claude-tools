@@ -115,6 +115,16 @@ class AddTests(Base):
         self.assertEqual(config.load().projects[self.root].bot_token, TOKEN)
 
 
+    def test_relink_keeps_per_project_overrides(self):
+        config.save(config.Config(42, {self.root: config.Project(
+            self.root, "x", "9:OLD", 1, finished_min_seconds=15, topic_delete_after_seconds=None)}))
+        api = FakeApi({"getMe": [{"username": "b"}], "getUpdates": [[upd(1, self.code)]]})
+        self.assertEqual(self.run_main(["add"], api, secrets_=(TOKEN, "yes")), 0)
+        p = config.load().projects[self.root]
+        self.assertEqual(p.bot_token, TOKEN)
+        self.assertEqual((p.finished_min_seconds, p.topic_delete_after_seconds), (15, None))
+
+
 class FailureTests(Base):
     def test_401_ends_early(self):
         api = FakeApi({"getMe": [{"username": "b"}], "getUpdates": [TelegramError("x", 401)]})

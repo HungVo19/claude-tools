@@ -291,7 +291,7 @@ def _deliver(found, cfg, anc, named, out):
     texts = st.take_inbox(cur["session_id"])
     if texts:
         try:  # the user is away: this turn ends with "Finished" (hook.py)
-            st.update_session(cur["session_id"], turn_from_telegram=True)
+            st.update_session(cur["session_id"], telegram_delivered_at=time.time())
         except Exception:
             _log_exc("turn flag")
         for text in texts:

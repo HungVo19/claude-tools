@@ -114,18 +114,21 @@ def _save(st, session, **fields):
     st.update_session(session.get("session_id"), **fields)
 
 
+_TOPIC_GONE = ("message thread not found", "topic_id_invalid", "topic_deleted")
+
+
 def _reopen(st, project, session, api):
-    """A resumed session's closed topic: reopen it. False after a transport failure."""
+    """A live session's closed topic: reopen it. False while it is still closed
+    (any error but "already open" or "gone"): the next event tries again."""
     topic = session["topic_id"]
     try:
         api.call("reopenForumTopic", chat_id=project.chat_id, message_thread_id=topic)
     except TelegramError as e:
-        if getattr(e, "code", None) is None:
-            return False
         desc = str(getattr(e, "description", "") or "").lower()
-        if getattr(e, "code", None) == 400 and ("topic" in desc or "thread" in desc) \
-                and "not_modified" not in desc and "not modified" not in desc:
+        if any(d in desc for d in _TOPIC_GONE):
             topic = None  # the topic is gone: a new one is made
+        elif "topic_not_modified" not in desc:  # not "already open": retry later
+            return False
     except Exception:
         return False
     st.discard_closed_topic(session["topic_id"])  # open again: never deleted while in use
@@ -138,7 +141,7 @@ def _topic(st, project, session, api):
     topic = session.get("topic_id")
     if topic is not None and st.topic_deleted(topic):
         _save(st, session, topic_id=None, reopen=False)
-    elif topic is not None and session.get("reopen"):
+    elif topic is not None and (session.get("reopen") or st.topic_closed(topic)):
         if not _reopen(st, project, session, api):
             return None, False
         if session.get("topic_id") is not None:
@@ -172,11 +175,12 @@ def _rename(st, project, session, api, now):
     """Silent: give the topic the conversation's current name, at most once per
     RENAME_EVERY seconds. A failed rename is tried again after the gap."""
     topic = session.get("topic_id")
-    if topic is None or st.topic_deleted(topic):
-        return
-    name = topic_name(st, session)
     last = _num(session.get("topic_renamed_at"))
-    if name == session.get("topic_name") or (last is not None and 0 <= now - last < RENAME_EVERY):
+    if topic is None or (last is not None and 0 <= now - last < RENAME_EVERY) \
+            or st.topic_deleted(topic):
+        return  # (the throttle first: no transcript read inside the gap)
+    name = topic_name(st, session)
+    if name == session.get("topic_name"):
         return
     _save(st, session, topic_renamed_at=float(now))
     try:
@@ -245,17 +249,18 @@ def _write_session(st, p, sid, env, proc_info, source, cur_id):
             pass
     prev = existing or {}
     title = p.get("session_title")
-    topic, reopen = prev.get("topic_id"), prev.get("reopen") is True
-    if source == "resume":  # take the old topic back (closed: reopened on first use)
-        topic, closed = st.reclaim_topic(sid, topic)
-        reopen = (reopen or closed) and topic is not None
+    # Every registration takes the session's old topic back, if it has one: a
+    # resume, but also a session the sweep wrongly took for dead. A pending close
+    # is cancelled; a closed topic is reopened on first use; a deleted one is not used.
+    topic, closed = st.reclaim_topic(sid, prev.get("topic_id"))
+    reopen = (prev.get("reopen") is True or closed) and topic is not None
     tpath = p.get("transcript_path")
     session = dict(prev)  # keeps muted, topic_name and the like
     session.update({
         "session_id": sid, "config_dir": str(cfg_dir), "account": accounts.account_label(cfg_dir),
         "cwd": p["cwd"], "claude_pid": pid, "claude_start": start,
         "topic_id": topic, "reopen": reopen, "secret": fresh or prev.get("secret"),
-        "heartbeat": time.time(),
+        "heartbeat": time.time(), "dead_seen_at": None,
         "last_nudge": 0 if source == "clear" else prev.get("last_nudge", 0),
         "title": title if isinstance(title, str) and title else None,
         "transcript_path": tpath if isinstance(tpath, str) and tpath else prev.get("transcript_path"),
@@ -310,7 +315,7 @@ def _session_start(st, p, sid, env, proc_info, cur_id):
     s = _write_session(st, p, sid, env, proc_info, source, cur_id)
     if not s.get("secret"):
         s["secret"] = secrets.token_hex(8)
-        st.put_session(s)
+        st.update_session(sid, secret=s["secret"])
     if source == "startup":
         try:
             _pending_prompt(st, sid, env)
@@ -383,8 +388,8 @@ def _notify(st, project, p, sid, env, proc_pair, cur_id, api_factory, t0):
         if muted or st.open_cards(sid, main_only=True) or \
                 time.time() - (s.get("last_nudge") or 0) < NUDGE_INTERVAL:
             return
-        s["last_nudge"] = time.time()
-        st.put_session(s)
+        s["last_nudge"] = now
+        st.update_session(sid, last_nudge=now)
         msg = p.get("message")
         text = cards.truncate(cards.redact(
             "⏳ Still waiting — " + _label(s) + "\n"
@@ -393,7 +398,7 @@ def _notify(st, project, p, sid, env, proc_pair, cur_id, api_factory, t0):
     else:
         finished = _finished_wanted(s, project, now) and not muted
         tpath = p.get("transcript_path")
-        fields = {"turn_started_at": None, "turn_had_card": False, "turn_from_telegram": False}
+        fields = {"turn_started_at": None, "turn_had_card": False, "last_stop_at": now}
         if isinstance(tpath, str) and tpath:
             fields["transcript_path"] = tpath
         _save(st, s, **fields)  # the turn is over
@@ -405,6 +410,8 @@ def _notify(st, project, p, sid, env, proc_pair, cur_id, api_factory, t0):
         def work():
             if finished:
                 _send_finished(st, project, s, api, text, markup)
+            elif s.get("topic_id") is not None and (s.get("reopen") or st.topic_closed(s["topic_id"])):
+                _topic(st, project, s, api)  # a live session's topic must not stay closed
             _rename(st, project, s, api, now)  # silent, so even when quiet or muted
         _network(work, deadline)
     else:
@@ -419,7 +426,17 @@ def _finished_wanted(s, project, now):
         limit = FINISHED_MIN_SECONDS
     started = _num(s.get("turn_started_at"))
     return (started is not None and now - started >= limit) or s.get("turn_had_card") is True \
-        or s.get("turn_from_telegram") is True
+        or _from_telegram(s, started)
+
+
+def _from_telegram(s, started):
+    """The monitor delivered a Telegram line during this turn: after its prompt
+    (UserPromptSubmit), or, when the turn had none, after the previous Stop."""
+    got = _num(s.get("telegram_delivered_at"))
+    if got is None:
+        return False
+    since = started if started is not None else _num(s.get("last_stop_at"))
+    return since is None or got >= since
 
 
 def _permission(st, project, p, sid, env, proc_pair, cur_id, api_factory):
@@ -498,7 +515,8 @@ def main(stdin_text, env, api_factory=_default_api, proc_info=None):
             _notify(st, project, p, sid, env, proc_pair, cur_id, api_factory, t0)
         elif event == "UserPromptSubmit":
             _close_main(st, sid)
-            st.update_session(sid, turn_started_at=time.time(), turn_had_card=False)
+            st.update_session(sid, turn_started_at=time.time(), turn_had_card=False,
+                              telegram_delivered_at=None)  # a terminal turn
         elif event in ("PostToolUse", "PostToolUseFailure"):
             _tool_done(st, p, sid)
         elif event == "SessionEnd":

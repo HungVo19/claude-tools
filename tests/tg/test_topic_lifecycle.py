@@ -148,7 +148,10 @@ class EndedTopicTests(unittest.TestCase):
         s["claude_start"] = None
         self.st.put_session(s)
         api = FakeApi()
-        leader.sweep(self.st, api, project=self.project)
+        t = time.time()
+        leader.sweep(self.st, api, now=t, project=self.project)
+        self.assertIsNotNone(self.st.get_session("dead"))  # one verdict is not enough
+        leader.sweep(self.st, api, now=t + 61, project=self.project)
         self.assertIsNone(self.st.get_session("dead"))
         self.assertIsNotNone(self.st.get_session("live"))
         self.assertIsNotNone(self.st.get_session("unknown"))
@@ -158,7 +161,9 @@ class EndedTopicTests(unittest.TestCase):
     def test_text_in_dead_sessions_topic_is_still_an_orphan(self):
         add_session(self.st, "dead", topic=40, alive=False)
         add_session(self.st, "live", topic=41)
-        leader.sweep(self.st, FakeApi(), project=self.project)
+        t = time.time()
+        leader.sweep(self.st, FakeApi(), now=t, project=self.project)
+        leader.sweep(self.st, FakeApi(), now=t + 61, project=self.project)
         cfg = config.Config(5, {self.project.root: self.project})
         api = FakeApi()
         router.route(self.st, self.project, cfg, msg(10, "hello?", chat=77, thread=40), api)
@@ -217,7 +222,7 @@ class EndedTopicTests(unittest.TestCase):
 
 
 def stop_from_telegram(st, sid, api=None):
-    st.update_session(sid, turn_from_telegram=True)
+    st.update_session(sid, telegram_delivered_at=time.time())
     return stop(sid, api or FakeApi())
 
 
@@ -397,7 +402,7 @@ class FinishedRuleTests(unittest.TestCase):
     def test_turn_from_telegram_sends_and_resets(self):
         sid = self.session()
         self.assertEqual(len(self.finished(stop_from_telegram(self.st, sid))), 1)
-        self.assertFalse(self.st.get_session(sid)["turn_from_telegram"])
+        self.assertEqual(stop(sid).calls, [])  # the next turn is the terminal's again
 
     def test_quiet_turn_writes_no_msgmap(self):
         sid = self.session()
@@ -427,11 +432,11 @@ class FinishedRuleTests(unittest.TestCase):
 
         class Out(io.StringIO):
             def write(self, s):
-                seen["flag"] = st.get_session("s1").get("turn_from_telegram")
+                seen["flag"] = st.get_session("s1").get("telegram_delivered_at")
                 return super().write(s)
         out = Out()
         monitor._deliver((st, st.get_session("s1")), None, [], None, out)
-        self.assertTrue(seen["flag"])
+        self.assertIsInstance(seen["flag"], float)
         self.assertIn("hi", out.getvalue())
 
 
@@ -500,9 +505,6 @@ class MuteTests(unittest.TestCase):
         self.assertIn("/unmute", text)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 class TopicNameTests(unittest.TestCase):
     """Feature 4: topics named after the conversation."""
@@ -532,7 +534,7 @@ class TopicNameTests(unittest.TestCase):
                          transcript_path=str(tpath or self.tpath))
         run(p)
         self.sid = p["session_id"]
-        self.st.update_session(self.sid, turn_from_telegram=True)
+        self.st.update_session(self.sid, telegram_delivered_at=time.time())
         return self.sid
 
     def stop(self, api=None, tpath=None):
@@ -651,3 +653,260 @@ class TopicNameTests(unittest.TestCase):
         name = [p["name"] for m, p in api.calls if m == "createForumTopic"][0]
         self.assertNotIn("A" * 40, name)
         self.assertTrue(name.startswith("deploy with"))
+
+
+class ReviewFixTests(unittest.TestCase):
+    """Task 17a review: topics of live sessions are never closed or deleted, and
+    the other review findings."""
+
+    def setUp(self):
+        self.enterContext(temp_data_dir())
+        self.project, self.st = setup_project()
+
+    def sweep(self, now, api=None):
+        api = api or FakeApi()
+        leader.sweep(self.st, api, now=now, project=self.project)
+        return api
+
+    def deletes(self, api):
+        return [p for m, p in api.calls if m == "deleteForumTopic"]
+
+    def closes(self, api):
+        return [p for m, p in api.calls if m == "closeForumTopic"]
+
+    # Critical 1
+    def test_wrong_dead_verdict_keeps_topic_and_never_deletes_it(self):
+        add_session(self.st, "s1", topic=40, alive=False)
+        t = time.time()
+        self.sweep(t)
+        self.sweep(t + 61)
+        self.assertIsNone(self.st.get_session("s1"))
+        self.assertIn("40", self.st.closed_topics())
+        # it was alive after all: its next hook re-registers it (first sight)
+        api = run(make_payload("Stop", session_id="s1", last_assistant_message="x"), proc=ME)[1]
+        self.assertEqual(self.st.get_session("s1")["topic_id"], 40)
+        self.assertIn("reopenForumTopic", methods(api))  # a quiet Stop reopens it too
+        api = self.sweep(t + 30 * DAY)
+        self.assertEqual(self.deletes(api), [])
+
+    def test_every_registration_source_reclaims_the_topic(self):
+        for source in ("startup", "compact", "resume", None):
+            with self.subTest(source=source), temp_data_dir():
+                project, st = setup_project()
+                st.record_ended_topic(44, "x", "sid-" + str(source))
+                if source is None:
+                    run(make_payload("Stop", session_id="sid-None", last_assistant_message="x"))
+                else:
+                    start(st, source=source, sid="sid-" + source)
+                self.assertEqual(st.get_session("sid-" + str(source))["topic_id"], 44)
+                self.assertEqual(st.ended_topics(), [])
+
+    def test_dead_twice_60s_apart_and_alive_clears_the_mark(self):
+        add_session(self.st, "s1", topic=40, alive=False)
+        t = time.time()
+        self.sweep(t)
+        self.assertEqual(self.st.get_session("s1")["dead_seen_at"], t)
+        self.sweep(t + 59)
+        self.assertIsNotNone(self.st.get_session("s1"))
+        self.assertEqual(self.st.ended_topics(), [])
+        add_session(self.st, "s2", topic=41)
+        self.st.update_session("s2", dead_seen_at=t)
+        self.sweep(t + 120)
+        self.assertIsNone(self.st.get_session("s2")["dead_seen_at"])
+        self.assertIsNone(self.st.get_session("s1"))
+
+    def test_reregistration_clears_dead_mark(self):
+        sid = start(self.st, topic=31, proc=ME)
+        self.st.update_session(sid, dead_seen_at=123.0)
+        start(self.st, source="compact", sid=sid, proc=ME)
+        self.assertIsNone(self.st.get_session(sid).get("dead_seen_at"))
+
+    def test_unreadable_or_mid_replace_session_file_counts_as_in_use(self):
+        self.st.record_ended_topic(50, "x", "gone")
+        bad = self.st.dir / "sessions" / "bad.json"
+        bad.parent.mkdir(parents=True, exist_ok=True)
+        bad.write_text("{half", encoding="utf-8")
+        self.assertTrue(self.st.topic_in_use(50))
+        self.assertEqual(self.closes(self.sweep(time.time())), [])
+        bad.unlink()
+        tmp = self.st.dir / "sessions" / "s9.json.tmp-123"
+        tmp.write_text("{}", encoding="utf-8")
+        self.assertTrue(self.st.topic_in_use(50))
+        tmp.unlink()
+        self.assertFalse(self.st.topic_in_use(50))
+        self.assertEqual(len(self.closes(self.sweep(time.time()))), 1)
+
+    def test_registered_session_id_blocks_close_and_delete(self):
+        self.st.record_ended_topic(50, "x", "back")
+        add_session(self.st, "back")  # registered again, without a topic yet
+        self.assertEqual(self.closes(self.sweep(time.time())), [])
+        self.st.set_closed_topic(51, session_id="back", chat_id=77, closed_at=0.0)
+        self.assertEqual(self.deletes(self.sweep(time.time())), [])
+
+    def test_delete_skipped_while_recorded_process_is_alive(self):
+        self.st.set_closed_topic(52, session_id="gone", chat_id=77, closed_at=0.0,
+                                 claude_pid=ME[0], claude_start=ME[1])
+        self.assertEqual(self.deletes(self.sweep(time.time())), [])
+        self.st.set_closed_topic(52, claude_pid=DEAD[0], claude_start=DEAD[1])
+        self.assertEqual(len(self.deletes(self.sweep(time.time()))), 1)
+
+    def test_closed_record_keeps_process_identity(self):
+        sid = start(self.st, topic=31)
+        run(make_payload("SessionEnd", session_id=sid, reason="logout"))
+        self.sweep(time.time())
+        info = self.st.closed_topics()["31"]
+        self.assertEqual((info["claude_pid"], info["claude_start"]), PROC)
+
+    # Important 2
+    def test_quiet_resumed_turn_reopens_its_topic(self):
+        sid = start(self.st, topic=31)
+        run(make_payload("SessionEnd", session_id=sid, reason="logout"))
+        self.sweep(time.time())
+        start(self.st, source="resume", sid=sid)
+        api = stop(sid)  # no Finished: a short turn from the terminal
+        self.assertEqual(methods(api), ["reopenForumTopic"])
+        self.assertNotIn("31", self.st.closed_topics())
+
+    def test_topic_in_closed_list_is_reopened_even_without_flag(self):
+        sid = start(self.st, topic=31)
+        self.st.set_closed_topic(31, session_id=sid, chat_id=77, closed_at=time.time())
+        self.assertFalse(self.st.get_session(sid).get("reopen"))
+        api = stop_from_telegram(self.st, sid)
+        self.assertEqual(methods(api), ["reopenForumTopic", "sendMessage"])
+
+    # Important 3
+    def test_notification_does_not_undo_a_concurrent_write(self):
+        sid = start(self.st, topic=31)
+        orig = state.ProjectState.open_cards
+
+        def racing(st_self, *a, **k):  # another process writes between read and write
+            st_self.update_session(sid, turn_had_card=True)
+            return orig(st_self, *a, **k)
+        from unittest import mock
+        with mock.patch.object(state.ProjectState, "open_cards", racing):
+            run(make_payload("Notification", session_id=sid, message="idle"))
+        s = self.st.get_session(sid)
+        self.assertTrue(s["turn_had_card"])
+        self.assertGreater(s["last_nudge"], 0)
+
+    # Important 4
+    def test_no_rights_error_is_retried_not_done(self):
+        sid = start(self.st, topic=31)
+        run(make_payload("SessionEnd", session_id=sid, reason="logout"))
+        err = bad("not enough rights to manage topics")
+        self.sweep(time.time(), FakeApi(responses={"closeForumTopic": [err]}))
+        self.assertEqual(len(self.st.ended_topics()), 1)
+        self.assertNotIn("31", self.st.closed_topics())
+        self.st.set_closed_topic(60, session_id="x", chat_id=77, closed_at=0.0)
+        self.sweep(time.time(), FakeApi(responses={"deleteForumTopic": [bad("thread rights")]}))
+        self.assertFalse(self.st.topic_deleted(60))
+
+    def test_topic_error_matches_known_descriptions_only(self):
+        for desc in ("TOPIC_NOT_MODIFIED", "topic_closed", "message thread not found",
+                     "TOPIC_ID_INVALID", "TOPIC_DELETED"):
+            self.assertTrue(leader._topic_error(bad(desc)), desc)
+        for desc in ("not enough rights to manage topics", "chat not found", "thread is busy"):
+            self.assertFalse(leader._topic_error(bad(desc)), desc)
+        self.assertFalse(leader._topic_error(TelegramError("Too Many Requests", 429)))
+
+    def test_reopen_429_or_403_is_retried(self):
+        for err in (TelegramError("Too Many Requests: retry after 5", 429),
+                    TelegramError("Forbidden: not enough rights", 403),
+                    TelegramError("Internal Server Error", 500)):
+            with self.subTest(code=err.code), temp_data_dir():
+                project, st = setup_project()
+                sid = start(st, topic=31)
+                st.set_closed_topic(31, session_id=sid, chat_id=77, closed_at=time.time())
+                api = stop_from_telegram(st, sid, FakeApi(responses={"reopenForumTopic": [err]}))
+                self.assertEqual(methods(api), ["reopenForumTopic"])
+                self.assertIn("31", st.closed_topics())
+                self.assertEqual(st.get_session(sid)["topic_id"], 31)
+                api = stop_from_telegram(st, sid)
+                self.assertEqual(methods(api), ["reopenForumTopic", "sendMessage"])
+                self.assertNotIn("31", st.closed_topics())
+
+    # Minor 1
+    def test_idle_delivery_then_terminal_turn_is_not_from_telegram(self):
+        sid = start(self.st, topic=31)
+        self.st.update_session(sid, telegram_delivered_at=time.time() - 30)
+        run(make_payload("UserPromptSubmit", session_id=sid))
+        self.st.update_session(sid, turn_started_at=time.time() - 5)
+        self.assertEqual(stop(sid).calls, [])
+
+    def test_delivery_during_the_turn_counts(self):
+        sid = start(self.st, topic=31)
+        run(make_payload("UserPromptSubmit", session_id=sid))
+        self.st.update_session(sid, turn_started_at=time.time() - 5,
+                               telegram_delivered_at=time.time())
+        self.assertEqual(len(sent(stop(sid))), 1)
+
+    def test_delivery_before_the_last_stop_does_not_count(self):
+        sid = start(self.st, topic=31)
+        self.st.update_session(sid, telegram_delivered_at=time.time() - 100)
+        stop(sid)  # that delivery's turn
+        self.st.update_session(sid, telegram_delivered_at=time.time() - 100)  # stale value
+        self.assertEqual(stop(sid).calls, [])
+
+    # Minor 2
+    def test_backing_off_records_do_not_use_up_the_cap(self):
+        t = time.time()
+        for topic in range(100, 106):
+            self.st.record_ended_topic(topic, "x", "s%d" % topic, chat_id=77, now=t)
+        for rec in self.st.ended_topics()[:leader.TOPICS_PER_SWEEP]:
+            rec["retry_at"] = t + 3600
+            self.st.put_ended_topic(rec)
+        api = self.sweep(t)
+        self.assertEqual(len(self.closes(api)), 1)
+
+    # Minor 3
+    def test_rename_throttle_checked_before_reading_transcript(self):
+        from unittest import mock
+        from bridge import transcripts
+        sid = start(self.st, topic=31)
+        self.st.update_session(sid, topic_renamed_at=time.time())
+        with mock.patch.object(transcripts, "session_title", return_value=None) as title:
+            stop(sid)
+        title.assert_not_called()
+
+    # Minor 4
+    def test_transcript_path_shape(self):
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+        from bridge import accounts, transcripts
+        acct = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(mock.patch.object(accounts, "account_dirs", return_value=[acct]))
+        good = acct / "projects" / "D--x" / "abc-123.jsonl"
+        deep = acct / "projects" / "D--x" / "sub" / "abc.jsonl"
+        flat = acct / "abc.jsonl"
+        badname = acct / "projects" / "D--x" / "a b.jsonl"
+        for f in (good, deep, flat, badname):
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text(json.dumps({"type": "ai-title", "aiTitle": "T"}) + "\n", encoding="utf-8")
+        self.assertEqual(transcripts.session_title(str(good)), "T")
+        for f in (deep, flat, badname):
+            self.assertIsNone(transcripts.own_transcript(str(f)), f)
+        dotted = str(acct / "projects" / "D--x" / ".." / "D--x" / "abc-123.jsonl")
+        self.assertIsNone(transcripts.own_transcript(dotted))
+        with mock.patch.object(Path, "is_symlink", return_value=True):
+            self.assertIsNone(transcripts.own_transcript(str(good)))  # a link is never read
+
+    def test_real_symlinked_transcript_rejected(self):
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+        from bridge import accounts, transcripts
+        acct = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(mock.patch.object(accounts, "account_dirs", return_value=[acct]))
+        good = acct / "projects" / "D--x" / "abc.jsonl"
+        good.parent.mkdir(parents=True)
+        good.write_text("{}", encoding="utf-8")
+        link = acct / "projects" / "D--x" / "lnk.jsonl"
+        try:
+            os.symlink(good, link)
+        except (OSError, NotImplementedError):
+            self.skipTest("creating symlinks needs a privilege on this machine")
+        self.assertIsNone(transcripts.own_transcript(str(link)))
+
+if __name__ == "__main__":
+    unittest.main()

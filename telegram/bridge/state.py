@@ -126,14 +126,36 @@ class ProjectState:
         s = self.get_session(sid)
         topic = s.get("topic_id") if isinstance(s, dict) else None
         if _int(topic) is not None:
-            self.record_ended_topic(topic, _label(s), sid, chat_id, now)
+            self.record_ended_topic(topic, _label(s), sid, chat_id, now,
+                                    claude_pid=s.get("claude_pid"),
+                                    claude_start=s.get("claude_start"))
         self.remove_session(sid)
+
+    def topic_in_use(self, topic_id):
+        """True when a session file names this topic, or when any session file
+        can't be read or is being replaced: unknown is never "free"."""
+        try:
+            files = list((self.dir / "sessions").iterdir())
+        except FileNotFoundError:
+            return False
+        except OSError:
+            return True
+        for f in files:
+            if f.name.endswith(".json"):
+                d = fsutil.read_json(f)
+                if not isinstance(d, dict) or d.get("topic_id") == topic_id:
+                    return True
+            elif ".json.tmp-" in f.name:
+                return True
+        return False
 
     # topics of ended sessions: ended_topics/<id>.json until closed, then
     # closed_topics.json until deleted (a deleted one stays there, marked)
-    def record_ended_topic(self, topic_id, label, sid, chat_id=None, now=None):
+    def record_ended_topic(self, topic_id, label, sid, chat_id=None, now=None,
+                           claude_pid=None, claude_start=None):
         rec = {"topic_id": topic_id, "label": label, "session_id": sid, "chat_id": chat_id,
-               "ended": float(time.time() if now is None else now)}
+               "ended": float(time.time() if now is None else now),
+               "claude_pid": claude_pid, "claude_start": claude_start}
         return fsutil.create_exclusive(self.dir / "ended_topics" / ("%d.json" % topic_id),
                                        json.dumps(rec).encode("utf-8"))
 
@@ -170,6 +192,11 @@ class ProjectState:
         d = self.closed_topics()
         if d.pop(str(topic_id), None) is not None:
             self._write_closed(d)
+
+    def topic_closed(self, topic_id):
+        """Closed by the sweep and not deleted: a live session must reopen it."""
+        info = self.closed_topics().get(str(topic_id))
+        return info is not None and not info.get("deleted")
 
     def topic_deleted(self, topic_id):
         return bool(self.closed_topics().get(str(topic_id), {}).get("deleted"))
