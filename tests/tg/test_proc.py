@@ -32,6 +32,25 @@ class ProcTests(unittest.TestCase):
         self.assertEqual(proc._walk(1, parents, starts.get, 12), [(2, 30), (3, 20), (4, 10)])
         self.assertEqual(proc._walk(1, parents, starts.get, 2), [(2, 30), (3, 20)])
 
+    @unittest.skipUnless(sys.platform == "win32", "Windows only")
+    def test_exited_process_is_dead_while_a_handle_is_open(self):
+        import subprocess
+        p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        try:
+            st = proc.start_time(p.pid)
+            self.assertTrue(proc.is_alive(p.pid, st))
+            p.kill()
+            p.wait()  # Popen still holds the handle, so the process object lingers
+            self.assertFalse(proc.is_alive(p.pid, st))
+        finally:
+            if p.poll() is None:
+                p.kill()
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows only")
+    def test_image_names_include_self(self):
+        names = proc.image_names()
+        self.assertTrue(names[os.getpid()].lower().startswith("python"))
+
 
 if __name__ == "__main__":
     unittest.main()

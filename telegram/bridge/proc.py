@@ -12,10 +12,12 @@ if _WIN:
     _k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
     _k32.CloseHandle.argtypes = [wintypes.HANDLE]
     _k32.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
+    _k32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
     _k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
     _k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
 
     _QUERY_LIMITED = 0x1000
+    _STILL_ACTIVE = 259
     _TH32CS_SNAPPROCESS = 0x2
     _INVALID = wintypes.HANDLE(-1).value
 
@@ -48,26 +50,56 @@ def start_time(pid):
         _k32.CloseHandle(h)
 
 
+def _exited(pid):
+    """True when pid has exited. A process object lingers while anyone holds a
+    handle to it, and GetProcessTimes still answers for it then."""
+    h = _k32.OpenProcess(_QUERY_LIMITED, False, pid)
+    if not h:
+        return True
+    try:
+        code = wintypes.DWORD()
+        if not _k32.GetExitCodeProcess(h, ctypes.byref(code)):
+            return False  # unknown is not "gone"
+        return code.value != _STILL_ACTIVE
+    finally:
+        _k32.CloseHandle(h)
+
+
 def is_alive(pid, start):
     st = start_time(pid)
-    return st is not None and st == start
+    return st is not None and st == start and not _exited(pid)
 
 
-def _parent_map():
+def _snapshot():
+    """[(pid, parent pid, image name)] for every process."""
     snap = _k32.CreateToolhelp32Snapshot(_TH32CS_SNAPPROCESS, 0)
     if not snap or snap == _INVALID:
-        return {}
-    out = {}
+        return []
+    out = []
     try:
         pe = _PE32()
         pe.dwSize = ctypes.sizeof(_PE32)
         ok = _k32.Process32FirstW(snap, ctypes.byref(pe))
         while ok:
-            out[pe.th32ProcessID] = pe.th32ParentProcessID
+            out.append((pe.th32ProcessID, pe.th32ParentProcessID, pe.szExeFile))
             ok = _k32.Process32NextW(snap, ctypes.byref(pe))
     finally:
         _k32.CloseHandle(snap)
     return out
+
+
+def _parent_map():
+    return {pid: ppid for pid, ppid, _ in _snapshot()}
+
+
+def image_names():
+    """{pid: image name} for every process, e.g. 'claude.exe'; {} on failure."""
+    if not _WIN:
+        return {}
+    try:
+        return {pid: name for pid, _, name in _snapshot()}
+    except Exception:
+        return {}
 
 
 def _walk(pid, parents, start_fn, depth):
