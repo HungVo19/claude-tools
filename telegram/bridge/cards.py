@@ -8,8 +8,9 @@ import re
 MAX_TEXT = 4096
 BODY_LIMIT = 3500
 BTN_LIMIT = 60
+REDACT_INPUT_MAX = 20000
 
-_KEY = r"[A-Za-z0-9_-]*(?:password|passwd|pwd|token|secret|api[_-]?key)"
+_KEY = r"[A-Za-z0-9_-]{0,40}(?:password|passwd|pwd|token|secret|api[_-]?key)"
 _REDACTIONS = [
     (re.compile(r"(?i)(authorization[\"']?[ \t]*[:=][ \t]*[\"']?)"
                 r"(?:(?:bearer|basic|digest|token|negotiate)[ \t]+)?[^\s\"',]+"), r"\1***"),
@@ -65,7 +66,7 @@ def _compose(prefix, body):
     """prefix + redacted body, truncated so the whole stays within 4096."""
     prefix = _clean(prefix)
     room = max(0, min(BODY_LIMIT, MAX_TEXT - _u16(prefix) - 1))
-    body, cut = truncate(redact(body), room)
+    body, cut = truncate(redact(_clean(body)[:REDACT_INPUT_MAX]), room)
     return prefix + body, cut
 
 

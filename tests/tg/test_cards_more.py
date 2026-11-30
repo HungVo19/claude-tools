@@ -1,3 +1,4 @@
+import time
 import unittest
 
 from bridge import cards
@@ -60,6 +61,16 @@ class CardsHardeningTest(unittest.TestCase):
         self.assertIn("(no input)", cards.permission_card("0123456789ab", {"tool_name": "X"})[0])
         q = {"tool_input": {"questions": [{"question": "q", "options": [{"label": ""}]}]}}
         self.assertEqual(buttons(cards.question_card("0123456789ab", q)[1])[0]["text"], "Option 1")
+
+    def test_redact_is_linear_on_adversarial_input(self):
+        for unit in ("a-", "-", "token-", "A_", "password ", "Authorization: ", "sk-"):
+            text = unit * (200000 // len(unit))
+            for fn in (cards.redact,
+                       lambda t: cards.permission_card(
+                           "0123456789ab", {"tool_name": "Bash", "tool_input": {"command": t}})):
+                t0 = time.perf_counter()
+                fn(text)
+                self.assertLess(time.perf_counter() - t0, 1.0, unit)
 
 
 if __name__ == "__main__":
