@@ -67,7 +67,8 @@ class PendingPromptTests(unittest.TestCase):
     def test_other_data_files_are_never_read_or_deleted(self):
         pid = self.st.dir.name
         for rel in (["projects.json"], [pid, "inbox", "x.txt"], [pid, "pending", "deeper", "x.txt"],
-                    [pid, "pending", "x.json"], ["x.txt"], [pid, "x.txt"]):
+                    [pid, "pending", "x.json"], ["x.txt"], [pid, "x.txt"],
+                    ["aaaaaaaaaaaa", "pending", "x.txt"]):  # another project's prompt
             f = self.put(rel) if rel != ["projects.json"] else paths.data_dir() / "projects.json"
             before = f.read_bytes()
             self.assertEqual(self.startup(f), [], rel)
@@ -211,6 +212,20 @@ class StaleSessionFileTests(unittest.TestCase):
         self.assertFalse(self.st.topic_in_use(9))
         self.assertTrue(self.st.topic_in_use(5))
 
+    def test_read_error_counts_as_in_use_at_any_age(self):
+        bad = self.st.dir / "sessions" / "c.json"
+        bad.write_text("{}", encoding="utf-8")
+        self.age(bad, 3600)
+        real = Path.read_bytes
+
+        def locked(p):
+            if p.name == "c.json":
+                raise PermissionError("sharing violation")
+            return real(p)
+        with mock.patch.object(Path, "read_bytes", locked):
+            self.assertTrue(self.st.topic_in_use(9))
+        self.assertFalse(self.st.topic_in_use(9))
+
     def test_prune_drops_old_tmp_session_files_only(self):
         d = self.st.dir / "sessions"
         old, new = d / "b.json.tmp-1", d / "c.json.tmp-2"
@@ -309,6 +324,38 @@ class TgAddNewTokenTests(unittest.TestCase):
         self.assertEqual(polls[0]["offset"], 0)  # never the old bot's offset
         self.assertEqual(polls[-1]["offset"], 8)  # the code is confirmed, not left for the worker
         self.assertIsNone(st.pairing())
+
+    def test_old_install_without_offset_bot_resets_on_the_new_bot(self):
+        config.save(config.Config(42, {self.root: config.Project(self.root, "x", "9:OLD", 4242)}))
+        st = state.ProjectState(paths.project_id(self.root))
+        st.set_offset(500)  # the old bot's, from before offset_bot was recorded
+        api = FakeApi({"getMe": [{"username": "b"}], "getUpdates": [[self.upd(7, self.code)]]})
+        rc, _ = self.add(api, ("123:NEW", "yes"))
+        self.assertEqual(rc, 0, self.out.getvalue())
+        self.assertEqual(st.offset_bot(), "9")  # recorded as the OLD bot's offset
+        self.assertEqual(st.get_offset(), 500)  # untouched until the new bot polls
+
+        class Lk:
+            def still_leader(self):
+                return True
+
+            def heartbeat(self):
+                pass
+        poll = FakeApi()
+        poll.token = "123:NEW"
+        project = config.load().projects[self.root]
+        leader.poll_once(project, config.load(), poll, Lk(), st)
+        self.assertEqual(poll.calls[0][1]["offset"], 0)
+
+    def test_remove_resets_offset_and_its_bot(self):
+        config.save(config.Config(42, {self.root: config.Project(self.root, "x", "9:OLD", 4242)}))
+        st = state.ProjectState(paths.project_id(self.root))
+        st.set_offset(500)
+        st.use_bot("9")
+        rc = tg.main(["remove"], api_factory=lambda t: FakeApi(), cwd=self.cwd, out=self.out)
+        self.assertEqual(rc, 0)
+        self.assertEqual(st.get_offset(), 0)
+        self.assertIsNone(st.offset_bot())
 
     def test_token_whitespace_is_removed(self):
         api = FakeApi({"getMe": [{"username": "b"}], "getUpdates": [[self.upd(1, self.code)]]})

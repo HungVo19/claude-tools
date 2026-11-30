@@ -208,6 +208,8 @@ def cmd_add(argv, api_factory, read_secret, wait_seconds, cwd, out):
     print("Waiting up to %d s..." % wait_seconds, file=out)
     project = config.Project(root, name, token, None)
     st = state.ProjectState(paths.project_id(root))
+    if new_token:  # the offset is the OLD bot's: say so, so the first poll with the new one resets it
+        st.remember_bot(bot_id(existing.bot_token))
     try:
         res = pair(project, api, st, code, wait_seconds, cfg.allowed_user_id, new_token=new_token)
     except PairAborted as e:
@@ -264,6 +266,10 @@ def cmd_remove(api_factory, cwd, out):
     for k in [k for k in cfg.projects if _same(k, p.root)]:
         del cfg.projects[k]
     config.save(cfg)
+    try:  # a bot linked here later starts from its own updates
+        state.ProjectState(paths.project_id(p.root)).reset_offset()
+    except OSError:
+        pass
     print("Removed %s." % p.name, file=out)
     print("Bot kept for reuse; rename it in @BotFather with /setname if you recycle it.", file=out)
     return 0

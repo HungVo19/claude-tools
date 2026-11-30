@@ -12,7 +12,7 @@ Runs your Claude Code sessions from your phone. Each project gets its own Telegr
 Every session gets its own **topic** in the bot chat, named after the conversation. A topic looks like this:
 
 ```
-📂 Fix the login redirect                      ← topic name
+Fix the login redirect                         ← topic name
 
 🔐 Bash
 
@@ -69,7 +69,7 @@ Send text in a session's topic and it goes to that session. You can also reply t
 | Command | What it does |
 |---|---|
 | `/new [prompt]` | Opens a new terminal tab on the PC and starts Claude in the project, optionally with a first prompt. With several Claude accounts, asks which one to use |
-| `/continue [text]` | Reopens the newest conversation that isn't open now, and sends it the text |
+| `/continue [text]` | Finds the newest conversation that isn't open now and asks you to confirm (**Continue** / **Cancel**); then reopens it and sends it the text |
 | `/resume` | Lists earlier conversations (five at a time, **More ▸** for the next) and reopens the one you pick, under the account that ran it |
 | `/sessions` | Lists the open sessions |
 | `/mute` | In a session's topic: no more Finished or waiting messages from that session. In General: from every session of the project. Cards still come through |
@@ -105,13 +105,14 @@ Send text in a session's topic and it goes to that session. You can also reply t
 - **Trust and login dialogs are terminal-only.** "Do you trust this folder?" and sign-in prompts don't go through hooks, so they can't be answered from the phone. A session started with `/new` in a folder Claude Code hasn't trusted yet waits at that dialog.
 - **A `.cmd`-installed claude** (the npm install on Windows) can't safely take a prompt on its command line, so `/new` saves the prompt to a file and it arrives through the session's inbox once the session has started. The new tab says where it is saved.
 - **A card may land in General.** If the bot can't reopen a session's closed topic (no rights, or Telegram is throttling it), that message goes to General instead. A card sent while Telegram is briefly throttling the bot (HTTP 429) can also land there.
-- Tested on Windows. macOS and Linux should work but are not tested.
+- **Windows only, for now.** The bridge tells which Claude process a session belongs to, and whether it is still running, through Windows process APIs. On macOS and Linux those checks have no implementation yet, so the monitor never finds its session (replies are never delivered) and sessions can't be told alive from dead. Don't install it there.
 
 ## Security
 
 - **Your Telegram account is the key.** There is no deny-list: whoever controls your Telegram account can approve any tool call Claude asks about, send Claude instructions, and start sessions on your PC. **Turn on two-step verification** in Telegram (Settings → Privacy and Security → Two-Step Verification), and don't pair a shared account.
 - **"Always allow" is permanent.** It adds the rule to your Claude Code settings, exactly as the same choice at the terminal does, and future sessions won't ask again. The button says where: "in this project (local)", "in this project" or "everywhere" (only "for this session" ends with the session). Remove a rule with `/permissions` or from `settings.json` if you change your mind.
 - **Bot chats are not end-to-end encrypted.** Telegram's servers can read what the bot sends: commands, file paths, Claude's messages. Cards are redacted (tokens, passwords and keys are replaced with `***`), but don't rely on that for anything you must keep secret.
+- **A leaked bot token** lets someone read what the bot receives and send messages and fake cards as the bot. It does not let them tap buttons or send text as you: the bridge only acts on your paired Telegram account. If a token leaks, revoke it in @BotFather (`/revoke`, pick the bot) and run `tg add` in the project with the new token.
 - **Tokens stay in one place:** `~/.claude-tools/telegram-data/`. On Windows that folder is made readable by you only. Tokens never go on a command line, and never appear in output or logs.
 - Only the paired account, in the paired chat, is heard. Anything else is ignored silently.
 

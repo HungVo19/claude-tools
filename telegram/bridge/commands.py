@@ -283,7 +283,10 @@ def _resume_page(st, project, offset, was_partial=False):
         return _none_text(project, convs) if offset == 0 else "No more conversations.", None
     page, more = convs[:PAGE], len(convs) > PAGE or cut
     ref = secrets.token_hex(6)
-    st.put_record("refs", ref, {"type": "resume", "offset": offset if page else offset - PAGE,
+    # "More" continues right after what this page showed (a cut-short page can hold
+    # fewer than PAGE); an empty cut-short page searches the same place again
+    st.put_record("refs", ref, {"type": "resume", "offset": offset,
+                                "next_offset": offset + len(page),
                                 "partial": partial, "created": time.time(),
                                 "items": [{"session_id": c.session_id, "config_dir": c.config_dir,
                                            "cwd": c.cwd} for c in page]})
@@ -327,8 +330,11 @@ def conversation_tap(st, project, key, ref, action):
         done = "Expired — send /%s again" % kind
         return done, done, None
     if action == "m":
-        offset = ref.get("offset") if router._int(ref.get("offset")) is not None else 0
-        text, markup = _resume_page(st, project, max(0, offset) + PAGE, ref.get("partial") is True)
+        nxt = router._int(ref.get("next_offset"))
+        if nxt is None:  # a ref from before next_offset existed
+            offset = router._int(ref.get("offset"))
+            nxt = (offset if offset is not None else 0) + PAGE
+        text, markup = _resume_page(st, project, max(0, nxt), ref.get("partial") is True)
         st.del_record("refs", key)
         return (None if markup else text), text, markup
     sid, config_dir = item.get("session_id"), item.get("config_dir")

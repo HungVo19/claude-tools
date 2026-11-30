@@ -297,13 +297,13 @@ def _write_session(st, p, sid, env, proc_info, source, cur_id):
 PENDING_ENV = "CT_PENDING_PROMPT_FILE"
 PENDING_ID_BASE = 9_000_000_000_000  # above any Telegram update id
 PENDING_MAX = 64 * 1024
-PROJECT_DIR_RE = re.compile(r"[0-9a-f]{12}")  # paths.project_id()
 
 
 def _pending_prompt(st, sid, env):
     """A /new prompt launch.py parked in a file (claude was a .cmd shim, whose
     command line cmd.exe would parse). Read once, and only from
-    <data dir>/<project id>/pending/<name>.txt: never any other data file."""
+    <data dir>/<this session's project id>/pending/<name>.txt: never another
+    project's prompt or any other data file."""
     raw = env.get(PENDING_ENV)
     if not raw:
         return
@@ -312,7 +312,7 @@ def _pending_prompt(st, sid, env):
         parts = f.relative_to(paths.data_dir().resolve()).parts
     except (OSError, ValueError, RuntimeError):
         return
-    if len(parts) != 3 or not PROJECT_DIR_RE.fullmatch(parts[0]) or parts[1] != "pending" \
+    if len(parts) != 3 or parts[0] != st.dir.name or parts[1] != "pending" \
             or not parts[2].lower().endswith(".txt") or not f.is_file():
         return
     try:

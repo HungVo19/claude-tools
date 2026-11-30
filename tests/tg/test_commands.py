@@ -531,7 +531,7 @@ class ConversationTests(unittest.TestCase):
 
     def test_partial_first_page_keeps_more(self):
         lists = {0: self.partial([conv(i, self.cwd) for i in range(3)]),
-                 5: self.partial([conv(i, self.cwd) for i in range(5, 7)])}
+                 3: self.partial([conv(i, self.cwd) for i in range(3, 5)])}
         self.listed.side_effect = lambda root, limit=5, offset=0: lists.get(offset, self.partial([]))
         self.route(msg(1, "/resume"))
         rows = self.last_markup()
@@ -540,7 +540,12 @@ class ConversationTests(unittest.TestCase):
         self.route(cb(2, ref + ":m"))
         e = self.edits()[-1]
         self.assertTrue(e["text"].endswith("(partial list)"))
-        self.assertEqual([r[0]["text"] for r in e["reply_markup"]["inline_keyboard"]][-1], "More ▸")
+        rows = e["reply_markup"]["inline_keyboard"]
+        self.assertEqual(rows[-1][0]["text"], "More ▸")
+        rec = self.st.get_record("refs", rows[0][0]["callback_data"][:12])
+        self.assertEqual(rec["offset"], 3)  # right after the three shown: nothing skipped
+        self.assertEqual([i["session_id"] for i in rec["items"]], ["sid-3", "sid-4"])
+        self.assertEqual(rec["next_offset"], 5)
 
     def test_later_empty_partial_page_says_so_and_offers_retry(self):
         lists = {0: self.partial([conv(i, self.cwd) for i in range(3)])}
@@ -553,11 +558,13 @@ class ConversationTests(unittest.TestCase):
         rows = e["reply_markup"]["inline_keyboard"]
         self.assertEqual(rows[-1][0]["text"], "More ▸")
         ref2 = rows[-1][0]["callback_data"][:12]
-        lists[5] = transcripts.Found([conv(5, self.cwd)])
+        self.assertEqual(self.st.get_record("refs", ref2)["next_offset"], 3)
+        lists[3] = transcripts.Found([conv(3, self.cwd)])
         self.route(cb(3, ref2 + ":m"))  # searched again at the same place
         e = self.edits()[-1]
         rec = self.st.get_record("refs", e["reply_markup"]["inline_keyboard"][0][0]["callback_data"][:12])
-        self.assertEqual([i["session_id"] for i in rec["items"]], ["sid-5"])
+        self.assertEqual(rec["offset"], 3)
+        self.assertEqual([i["session_id"] for i in rec["items"]], ["sid-3"])
         self.assertTrue(e["text"].endswith("(partial list)"))  # earlier pages were cut short
 
     def test_untitled_conversation_uses_id(self):

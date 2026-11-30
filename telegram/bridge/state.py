@@ -57,7 +57,7 @@ def _label(s):
                               + " " + str(s.get("session_id", ""))[:6]).strip()
 
 
-UNSURE_FOR = 300  # an unreadable or half-written session file counts as "in use" this long
+UNSURE_FOR = 300  # a half-written or unparsable session file counts as "in use" this long
 
 
 def _fresh(p, now):
@@ -68,6 +68,16 @@ def _fresh(p, now):
         return False  # gone meanwhile: it was a write that has finished
     except OSError:
         return True
+
+
+def _read_session_file(p):
+    """The parsed file, or None when it doesn't parse. A read error raises
+    OSError (read_json would hide it as None)."""
+    raw = p.read_bytes()
+    try:
+        return json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return None
 
 
 def _mtime(p):
@@ -158,11 +168,16 @@ class ProjectState:
         now = time.time()
         for f in files:
             if f.name.endswith(".json"):
-                d = fsutil.read_json(f)
+                try:
+                    d = _read_session_file(f)
+                except FileNotFoundError:
+                    continue  # removed meanwhile: that session is gone
+                except OSError:
+                    return True  # can't read it now (locked, no access): unknown, at any age
                 if isinstance(d, dict):
                     if d.get("topic_id") == topic_id:
                         return True
-                elif _fresh(f, now):
+                elif _fresh(f, now):  # won't parse: half-written if fresh, else junk
                     return True
             elif ".tmp-" in f.name and _fresh(f, now):
                 return True
@@ -476,6 +491,21 @@ class ProjectState:
     def set_offset(self, n):
         fsutil.atomic_write_json(self.dir / "offset", int(n))
 
+    def offset_bot(self):
+        """The bot id the offset belongs to, or None when not recorded yet."""
+        return fsutil.read_json(self.dir / "offset_bot")
+
+    def remember_bot(self, bot_id):
+        """Record the offset's bot only when none is recorded (an install from
+        before offset_bot existed); never resets anything."""
+        if bot_id and self.offset_bot() is None:
+            fsutil.atomic_write_json(self.dir / "offset_bot", bot_id)
+
+    def reset_offset(self):
+        """Forget the offset and its bot (tg remove): the next bot starts clean."""
+        self.set_offset(0)
+        _unlink(self.dir / "offset_bot")
+
     def use_bot(self, bot_id):
         """The offset belongs to one bot. When the project now uses another one
         (tg add with a new token), start over at 0: the new bot's update ids are
@@ -483,7 +513,7 @@ class ProjectState:
         A first call only records the bot."""
         if not bot_id:
             return
-        cur = fsutil.read_json(self.dir / "offset_bot")
+        cur = self.offset_bot()
         if cur == bot_id:
             return
         if cur is not None:
