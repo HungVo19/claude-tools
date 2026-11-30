@@ -1,5 +1,9 @@
+import http.client
+import io
 import json
 import unittest
+import urllib.error
+from unittest import mock
 
 from bridge import telegram_api
 from bridge.telegram_api import Api, TelegramError, scrub
@@ -54,16 +58,94 @@ class ParseTests(unittest.TestCase):
         self.assertNotIn(TOKEN, str(cm.exception))
 
 
-class NetworkTests(unittest.TestCase):
-    def test_error_message_has_no_token(self):
+class _Resp:
+    status = 200
+
+    def __init__(self, body=b'{"ok":true,"result":1}'):
+        self._body = body
+
+    def read(self):
+        return self._body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+class CallTests(unittest.TestCase):
+    def setUp(self):
+        self.api = Api(TOKEN, timeout=7)
+
+    def _patched(self, **kw):
+        return mock.patch("urllib.request.urlopen", **kw)
+
+    def assertClean(self, cm):
+        self.assertNotIn(TOKEN, str(cm.exception))
+        self.assertIsNone(cm.exception.__context__)
+        self.assertIsNone(cm.exception.__cause__)
+
+    def test_urlerror_scrubbed_and_unchained(self):
+        err = urllib.error.URLError("fail /bot%s/getMe" % TOKEN)
+        with self._patched(side_effect=err):
+            with self.assertRaises(TelegramError) as cm:
+                self.api.call("getMe")
+        self.assertClean(cm)
+        self.assertIn("bot***", str(cm.exception))
+
+    def test_incomplete_read_wrapped(self):
+        with self._patched(side_effect=http.client.IncompleteRead(b"")):
+            with self.assertRaises(TelegramError) as cm:
+                self.api.call("getMe")
+        self.assertClean(cm)
+
+    def test_bad_token_scrubbed(self):
+        bad = "123456789:" + "A" * 35 + "\n"
+        api = Api(bad)
+        err = http.client.InvalidURL("URL can't contain control characters. '/bot%s/x'" % bad)
+        with self._patched(side_effect=err):
+            with self.assertRaises(TelegramError) as cm:
+                api.call("getMe")
+        self.assertNotIn(TOKEN, str(cm.exception))
+        self.assertIsNone(cm.exception.__context__)
+
+    def test_bad_token_real_request_builds_telegram_error(self):
         class Local(Api):
             BASE = "http://127.0.0.1:9"
-        api = Local(TOKEN, timeout=2)
         with self.assertRaises(TelegramError) as cm:
-            api.call("getMe")
+            Local("123456789:" + "A" * 35 + "\n x", timeout=1).call("getMe")
         self.assertNotIn(TOKEN, str(cm.exception))
-        self.assertIsNone(cm.exception.__cause__)
-        self.assertTrue(cm.exception.__suppress_context__)
+        self.assertIsNone(cm.exception.__context__)
+
+    def test_timeout_arithmetic(self):
+        with self._patched(return_value=_Resp()) as m:
+            self.api.call("getUpdates", timeout=30)
+            self.assertEqual(m.call_args.kwargs["timeout"], 40)
+            self.api.call("getMe")
+            self.assertEqual(m.call_args.kwargs["timeout"], 7)
+
+    def test_http_429_retry_after_through_call(self):
+        body = b'{"ok":false,"error_code":429,"parameters":{"retry_after":3}}'
+        err = urllib.error.HTTPError("u", 429, "Too Many", {}, io.BytesIO(body))
+        with self._patched(side_effect=err):
+            with self.assertRaises(TelegramError) as cm:
+                self.api.call("sendMessage")
+        self.assertEqual(cm.exception.retry_after, 3)
+
+    def test_5xx_html_body(self):
+        err = urllib.error.HTTPError("u", 502, "Bad", {}, io.BytesIO(b"<html>x</html>"))
+        with self._patched(side_effect=err):
+            with self.assertRaises(TelegramError) as cm:
+                self.api.call("getMe")
+        self.assertEqual(cm.exception.code, 502)
+
+    def test_none_params_dropped(self):
+        with self._patched(return_value=_Resp()) as m:
+            self.api.call("sendMessage", text="hi", reply_markup=None)
+        req = m.call_args.args[0]
+        self.assertEqual(json.loads(req.data), {"text": "hi"})
+        self.assertEqual(req.get_header("Content-type"), "application/json")
 
 
 class FakeApiTests(unittest.TestCase):

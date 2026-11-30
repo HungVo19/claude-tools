@@ -50,20 +50,25 @@ class Api:
     def call(self, method, **params):
         params = {k: v for k, v in params.items() if v is not None}
         sock_timeout = params["timeout"] + 10 if "timeout" in params else self.timeout
-        req = urllib.request.Request(
-            "%s/bot%s/%s" % (self.BASE, self.token, method),
-            data=json.dumps(params).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
+        failure = None
         try:
+            req = urllib.request.Request(
+                "%s/bot%s/%s" % (self.BASE, self.token, method),
+                data=json.dumps(params).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
             with urllib.request.urlopen(req, timeout=sock_timeout) as resp:
                 status, body = resp.status, resp.read()
         except urllib.error.HTTPError as e:
             try:
                 status, body = e.code, e.read()
             except Exception:
-                raise self._err("HTTP error %s" % e.code, e.code) from None
-        except (urllib.error.URLError, OSError, socket.timeout) as e:
-            raise self._err("Network error: %s" % e, None) from None
+                failure = self._err("HTTP error %s" % e.code, e.code)
+        except Exception as e:
+            failure = self._err("Request failed: %s" % e)
+        # Raised outside the except block so the original exception (whose
+        # text/url holds the token) is not kept in __context__.
+        if failure is not None:
+            raise failure
         return self._parse(status, body)
