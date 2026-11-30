@@ -115,6 +115,66 @@ class AddTests(Base):
         self.assertEqual(config.load().projects[self.root].bot_token, TOKEN)
 
 
+class FailureTests(Base):
+    def test_401_ends_early(self):
+        api = FakeApi({"getMe": [{"username": "b"}], "getUpdates": [TelegramError("x", 401)]})
+        t0 = time.monotonic()
+        self.assertEqual(self.run_main(["add"], api, wait=30), 1)
+        self.assertLess(time.monotonic() - t0, 5)
+        self.assertIn("revoked", self.text())
+
+    def test_409_ends_early(self):
+        api = FakeApi({"getMe": [{"username": "b"}], "getUpdates": [TelegramError("x", 409)]})
+        self.assertEqual(self.run_main(["add"], api, wait=30), 1)
+        self.assertIn("Another program is polling", self.text())
+
+    def test_network_error_shown_on_timeout(self):
+        api = FakeApi({"getMe": [{"username": "b"}],
+                       "getUpdates": [TelegramError("network down")] * 3})
+        self.assertEqual(self.run_main(["add"], api, wait=1), 1)
+        self.assertIn("network down", self.text())
+        self.assertFalse((self.data / "projects.json").exists())
+
+    def test_reloads_config_after_pairing(self):
+        other = config.Project("/other", "other", "9:O", 5)
+        test = self
+
+        class Api2(FakeApi):
+            def call(self, method, **p):
+                if method == "getUpdates":
+                    config.save(config.Config(42, {"/other": other}))
+                return super().call(method, **p)
+        api = Api2({"getMe": [{"username": "b"}], "getUpdates": [[upd(1, self.code)]]})
+        self.assertEqual(self.run_main(["add"], api), 0)
+        self.assertIn("/other", config.load().projects)
+        self.assertIn(self.root, config.load().projects)
+
+    def test_allowed_user_changed_during_wait_aborts(self):
+        class Api2(FakeApi):
+            def call(self, method, **p):
+                if method == "getUpdates":
+                    config.save(config.Config(7, {}))
+                return super().call(method, **p)
+        api = Api2({"getMe": [{"username": "b"}], "getUpdates": [[upd(1, self.code)]]})
+        self.assertEqual(self.run_main(["add"], api), 1)
+        self.assertNotIn(self.root, config.load().projects)
+
+    def test_ctrl_c_and_unexpected_errors(self):
+        def boom(p):
+            raise KeyboardInterrupt
+        rc = tg.main(["add"], read_secret=boom, cwd=self.cwd, out=self.out)
+        self.assertEqual(rc, 1)
+        self.assertIn("Cancelled; nothing was saved.", self.text())
+        self.out.seek(0)
+        self.out.truncate(0)
+
+        def bad(p):
+            raise ValueError("secret detail")
+        rc = tg.main(["add"], read_secret=bad, cwd=self.cwd, out=self.out)
+        self.assertEqual(rc, 1)
+        self.assertEqual(self.text().strip(), "Error: ValueError")
+
+
 class PairLeaderTests(Base):
     def _held(self):
         pid = paths.project_id(self.root)

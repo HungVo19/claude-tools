@@ -26,6 +26,10 @@ TOPICS_NOTE = ("Could not enable topics automatically; enable 'Topics' for the b
                "@BotFather (Bot Settings) or replies will be used instead")
 
 
+class PairAborted(Exception):
+    """Pairing cannot succeed; the message is safe to show (already scrubbed)."""
+
+
 def _msg(err):
     return getattr(err, "description", None) or str(err)
 
@@ -48,18 +52,28 @@ def _match(update, code, allowed_user_id):
 
 
 def _pair_direct(api, st, code, deadline, allowed_user_id, clock):
+    last_err = None
     while True:
         remaining = deadline - clock()
         if remaining <= 0:
+            if last_err is not None:
+                raise PairAborted("No code received; last Telegram error: %s" % _msg(last_err))
             return None
         started = clock()
         try:
             updates = api.call("getUpdates", offset=st.get_offset(),
                                timeout=max(0, min(10, int(remaining))),
                                allowed_updates=["message"])
-        except TelegramError:
-            time.sleep(min(1.0, max(0.0, deadline - clock())))
+        except TelegramError as e:
+            if e.code == 401:
+                raise PairAborted("Telegram rejected the token (401); it may have been revoked.")
+            if e.code == 409:
+                raise PairAborted("Another program is polling this bot, or a webhook is set (409).")
+            last_err = e
+            delay = e.retry_after if (e.code == 429 and e.retry_after) else 1.0
+            time.sleep(min(delay, max(0.0, deadline - clock())))
             continue
+        last_err = None
         found = None
         for u in updates if isinstance(updates, list) else []:
             if not isinstance(u, dict) or not isinstance(u.get("update_id"), int):
@@ -154,11 +168,19 @@ def cmd_add(argv, api_factory, read_secret, wait_seconds, cwd, out):
     print("Waiting up to %d s..." % wait_seconds, file=out)
     project = config.Project(root, name, token, None)
     st = state.ProjectState(paths.project_id(root))
-    res = pair(project, api, st, code, wait_seconds, cfg.allowed_user_id)
+    try:
+        res = pair(project, api, st, code, wait_seconds, cfg.allowed_user_id)
+    except PairAborted as e:
+        print("%s Nothing was saved." % e, file=out)
+        return 1
     if res is None:
         print("No code received; nothing was saved.", file=out)
         return 1
     user_id, chat_id = res
+    cfg = config.load()  # the wait can be long; another tg may have changed the file
+    if cfg.allowed_user_id is not None and cfg.allowed_user_id != user_id:
+        print("This bot is paired to another user now. Nothing was saved.", file=out)
+        return 1
     try:
         api.call("sendMessage", chat_id=chat_id, text="✅ Paired with %s." % name)
     except TelegramError:
@@ -220,6 +242,17 @@ def cmd_test(api_factory, cwd, out):
 
 def main(argv, api_factory=Api, read_secret=getpass.getpass, wait_seconds=300,
          cwd=None, out=sys.stdout):
+    try:
+        return _run(argv, api_factory, read_secret, wait_seconds, cwd, out)
+    except KeyboardInterrupt:
+        print("Cancelled; nothing was saved.", file=out)
+        return 1
+    except Exception as e:
+        print("Error: %s" % (str(e) if isinstance(e, OSError) else type(e).__name__), file=out)
+        return 1
+
+
+def _run(argv, api_factory, read_secret, wait_seconds, cwd, out):
     cwd = cwd or os.getcwd()
     if not argv or argv[0] in ("-h", "--help", "help"):
         print(USAGE.rstrip(), file=out)
@@ -241,7 +274,4 @@ def main(argv, api_factory=Api, read_secret=getpass.getpass, wait_seconds=300,
 
 
 if __name__ == "__main__":
-    try:
-        sys.exit(main(sys.argv[1:]))
-    except KeyboardInterrupt:
-        sys.exit(1)
+    sys.exit(main(sys.argv[1:]))
