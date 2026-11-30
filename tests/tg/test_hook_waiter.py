@@ -316,6 +316,77 @@ class WaiterTests(unittest.TestCase):
             self.assertEqual(api.calls[0][0], "createForumTopic")
             self.assertEqual(api.calls[1][1]["message_thread_id"], 44)
 
+    def test_subagent_card_is_labelled(self):
+        with temp_data_dir():
+            project, st, session = setup()
+            api = sent_api()
+            run_waiter(fixture("permission_bash.json", agent_id="ag1"), project, st, session,
+                       api, Ticker(claim_on(st, 1, {"action": "a", "text": None})))
+            self.assertTrue(api.calls[0][1]["text"].startswith("🤖 Subagent — 🔐 Bash"))
+            api = sent_api()
+            run_waiter(fixture("permission_bash.json"), project, st, session,
+                       api, Ticker(lambda i: [st.write_claim(c["card_id"], {"action": "a"})
+                                               for c in st.open_cards("s1")]))
+            self.assertTrue(api.calls[0][1]["text"].startswith("🔐 Bash"))
+
+    def test_subagent_label_stays_within_cap(self):
+        from bridge import cards
+        with temp_data_dir():
+            project, st, session = setup()
+            api = sent_api()
+            p = fixture("permission_plan.json", agent_id="ag1",
+                        tool_input={"plan": "x" * 3000 + "😀" * 2000})
+            run_waiter(p, project, st, session, api,
+                       Ticker(claim_on(st, 1, {"action": "pm", "text": None})))
+            sent = api.calls[0][1]["text"]
+            self.assertTrue(sent.startswith("🤖 Subagent — 📋 Plan ready"))
+            self.assertLessEqual(cards._u16(sent), cards.MAX_TEXT)
+            self.assertLessEqual(cards._u16(api.calls[-1][1]["text"]), cards.MAX_TEXT)
+
+    def test_question_without_valid_questions_is_silent(self):
+        with temp_data_dir():
+            project, st, session = setup()
+            api = sent_api()
+            for ti in ({"questions": []}, {"questions": [{"question": 3}, "x"]}, {}, None):
+                p = fixture("permission_question.json", tool_input=ti)
+                t = Ticker()
+                self.assertEqual(run_waiter(p, project, st, session, api, t), "")
+                self.assertEqual(t.slept, [])
+            self.assertEqual(api.calls, [])
+            self.assertEqual(st._cards(), [])
+
+    def test_transient_read_failures_do_not_end_wait(self):
+        with temp_data_dir():
+            project, st, session = setup()
+            real_gs, real_gc, real_hs = st.get_session, st.get_card, st.has_session
+            misses = {"gs": 1, "gc": 1, "hs": 1}
+
+            def flaky(name, real, miss_value):
+                def f(*a, **k):
+                    if misses[name]:
+                        misses[name] -= 1
+                        return miss_value
+                    return real(*a, **k)
+                return f
+            st.get_session = flaky("gs", real_gs, None)
+            st.get_card = flaky("gc", real_gc, None)
+            st.has_session = flaky("hs", real_hs, False)
+            t = Ticker(claim_on(st, 3, {"action": "a", "text": None}))
+            out = run_waiter(fixture("permission_bash.json"), project, st, session,
+                             sent_api(), t)
+            self.assertEqual(json.loads(out)["hookSpecificOutput"]["decision"],
+                             {"behavior": "allow"})
+            self.assertEqual(t.n, 3)
+
+    def test_claude_identity_read_once_from_passed_session(self):
+        with temp_data_dir():
+            project, st, session = setup()
+            on_disk = dict(session, claude_pid=DEAD[0], claude_start=DEAD[1])
+            st.put_session(on_disk)  # a rewrite on disk must not change who we watch
+            out = run_waiter(fixture("permission_bash.json"), project, st, session, sent_api(),
+                             Ticker(claim_on(st, 2, {"action": "a", "text": None})))
+            self.assertNotEqual(out, "")
+
     @unittest.skip("enabled in Task 11")
     def test_no_leader_hook_polls_itself(self):
         pass

@@ -14,6 +14,8 @@ from . import cards, decisions, proc
 MAIN_DEADLINE = 23 * 3600
 SUBAGENT_DEADLINE = 600
 TICK = 0.5
+SESSION_MISSES = 2
+SUBAGENT_LABEL = "🤖 Subagent — "
 NET_TIMEOUT = 5.0  # wall limit for one Telegram call made by the waiter
 
 _RENDER = {"permission": cards.permission_card, "question": cards.question_card,
@@ -80,17 +82,18 @@ def wait_for_answer(st, card_id, deadline, session, poll_fallback,
     """The claim dict, or None when the card closed, claude or its session went
     away, or the deadline passed."""
     sid = session.get("session_id")
-    pid, start = session.get("claude_pid"), session.get("claude_start")
+    pid, start = session.get("claude_pid"), session.get("claude_start")  # read once
+    misses = 0
     while True:
         claim = st.read_claim(card_id)
         if claim is not None:
             return claim
-        card = st.get_card(card_id)
-        if not isinstance(card, dict) or card.get("status") == "closed":
+        if st.is_closed(card_id):  # marker only: a failed card read is not "closed"
             return None
         if start is not None and not proc.is_alive(pid, start):
             return None
-        if st.get_session(sid) is None:
+        misses = 0 if st.has_session(sid) else misses + 1
+        if misses >= SESSION_MISSES:  # gone on consecutive checks, not one racy stat
             return None
         if clock() >= deadline:
             return None
@@ -115,6 +118,8 @@ def handle_permission(payload, project, st, session, api, now=time.time, clock=t
             def poll_fallback():
                 return None
         kind = _kind(tool)
+        if kind == "question" and not cards.valid_questions(payload.get("tool_input")):
+            return ""  # nothing answerable from the phone: leave it to the terminal
         agent = payload.get("agent_id") or None
         span = SUBAGENT_DEADLINE if agent else MAIN_DEADLINE
         deadline = clock() + span
@@ -128,7 +133,8 @@ def handle_permission(payload, project, st, session, api, now=time.time, clock=t
             "waiter_pid": os.getpid(), "waiter_start": proc.start_time(os.getpid()),
         }
         card_id = st.add_card(record)
-        text, markup = _RENDER[kind](card_id, payload)
+        text, markup = _RENDER[kind](card_id, payload,
+                                     label=SUBAGENT_LABEL if agent else "")
 
         _short(api)
 

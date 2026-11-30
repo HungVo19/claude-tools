@@ -67,6 +67,16 @@ class ProjectState:
             return None
         return fsutil.read_json(self.dir / "sessions" / (sid + ".json"))
 
+    def has_session(self, sid):
+        """True while the session file exists, readable or not (a read can fail
+        transiently while another writer replaces it)."""
+        if _bad(sid):
+            return False
+        try:
+            return (self.dir / "sessions" / (sid + ".json")).exists()
+        except OSError:
+            return True  # unknown is not "gone"
+
     def remove_session(self, sid):
         if _bad(sid):
             return
@@ -102,6 +112,12 @@ class ProjectState:
     # cards
     def _closed(self, card_id):
         return (self.dir / "closed" / card_id).exists()
+
+    def is_closed(self, card_id):
+        """Closed per the marker alone, the source of truth."""
+        if _bad(card_id):
+            return False
+        return self._closed(card_id)
 
     def _cards(self):
         out = []

@@ -5,7 +5,9 @@ stays in charge. Never guess an allow.
 """
 import re
 
-_SUGGESTION = re.compile(r"^s(0|[1-9][0-9]{0,3})$")
+from . import cards
+
+_SUGGESTION = re.compile(r"s(0|[1-9][0-9]{0,3})")  # always used with fullmatch
 _OUTCOMES = {"a": "allowed", "d": "denied", "n": "denied", "answers": "answered",
              "pa": "approved", "pm": "approved", "pr": "rejected"}
 
@@ -28,7 +30,7 @@ def _permission(card, action, answer):
         note = _text(answer)
         return {"behavior": "deny",
                 "message": "Denied from Telegram: " + note if note else "Denied from Telegram."}
-    m = _SUGGESTION.match(action)
+    m = _SUGGESTION.fullmatch(action)
     if not m:
         return None
     sugg = card.get("suggestions")
@@ -45,11 +47,8 @@ def _question(card, action, answer):
     given = answer.get("answers")
     if not isinstance(tool_input, dict) or not isinstance(given, dict) or not given:
         return None
-    qs = tool_input.get("questions")
-    if not isinstance(qs, list):
-        return None
-    wanted = {str(qi): q["question"] for qi, q in enumerate(qs)
-              if isinstance(q, dict) and isinstance(q.get("question"), str)}
+    # the same questions the card rendered as answerable
+    wanted = {str(qi): q["question"] for qi, q in cards.valid_questions(tool_input)}
     # every question answered, nothing extra, every answer a string
     if not wanted or set(given) != set(wanted) or \
             not all(isinstance(v, str) for v in given.values()):
@@ -91,6 +90,6 @@ def decision_for(card, answer, payload):
 def outcome_for(answer):
     """Short word recorded as the card's outcome once the decision is emitted."""
     action = answer.get("action") if isinstance(answer, dict) else None
-    if isinstance(action, str) and _SUGGESTION.match(action):
+    if isinstance(action, str) and _SUGGESTION.fullmatch(action):
         return "allowed"
     return _OUTCOMES.get(action, "answered")

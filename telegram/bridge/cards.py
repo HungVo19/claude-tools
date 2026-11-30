@@ -148,10 +148,10 @@ def _summary(tool, inp):
     return json.dumps(inp, ensure_ascii=False, separators=(",", ":"), default=str)
 
 
-def permission_card(card_id, payload):
+def permission_card(card_id, payload, label=""):
     payload = _dict(payload)
     tool = _clean(payload.get("tool_name", "?"))[:100]
-    text, cut = _compose("🔐 %s\n\n" % tool, _summary(payload.get("tool_name"), payload.get("tool_input")))
+    text, cut = _compose(label + "🔐 %s\n\n" % tool, _summary(payload.get("tool_name"), payload.get("tool_input")))
     rows = [_btn(card_id, "Allow", "a")]
     for i, s in enumerate(_list(payload.get("permission_suggestions"))):
         if isinstance(s, dict):
@@ -162,18 +162,23 @@ def permission_card(card_id, payload):
     return text, {"inline_keyboard": rows}
 
 
-def question_card(card_id, payload):
-    qs = _list(_dict(_dict(payload).get("tool_input")).get("questions"))
-    valid = [q for q in qs if isinstance(q, dict)]
+def valid_questions(tool_input):
+    """[(index, question)] for the questions a card can answer: dicts with a string
+    `question`. Each one always gets a "type an answer" path."""
+    qs = _list(_dict(tool_input).get("questions"))
+    return [(qi, q) for qi, q in enumerate(qs)
+            if isinstance(q, dict) and isinstance(q.get("question"), str)]
+
+
+def question_card(card_id, payload, label=""):
+    valid = valid_questions(_dict(payload).get("tool_input"))
     if not valid:
         return "❓ Claude has a question (open the terminal to see it)", {"inline_keyboard": []}
     lines, rows = [], []
-    for qi, q in enumerate(qs):
-        if not isinstance(q, dict):
-            continue
+    for qi, q in valid:
         num = "%d. " % (qi + 1) if len(valid) > 1 else ""
         head = q.get("header")
-        lines.append("❓ %s%s%s" % (num, "%s: " % head if head else "", q.get("question", "")))
+        lines.append("❓ %s%s%s" % (num, "%s: " % head if head else "", q["question"]))
         for oi, o in enumerate(_list(q.get("options"))):
             if not isinstance(o, dict):
                 continue
@@ -185,14 +190,14 @@ def question_card(card_id, payload):
             rows.append(_btn(card_id, _label(name) or "Option %d" % (oi + 1), "q%d.%d" % (qi, oi)))
         rows.append(_btn(card_id, "✏️ Type an answer", "t%d" % qi))
         lines.append("")
-    text, cut = _compose("", "\n".join(lines).rstrip())
+    text, cut = _compose(label, "\n".join(lines).rstrip())
     _more(card_id, rows, cut)
     return text, {"inline_keyboard": rows}
 
 
-def plan_card(card_id, payload):
+def plan_card(card_id, payload, label=""):
     plan = _dict(_dict(payload).get("tool_input")).get("plan", "")
-    text, cut = _compose("📋 Plan ready for approval\n\n", plan if plan else "(empty plan)")
+    text, cut = _compose(label + "📋 Plan ready for approval\n\n", plan if plan else "(empty plan)")
     rows = [
         _btn(card_id, "Approve (auto mode)", "pa"),
         _btn(card_id, "Approve (manually approve edits)", "pm"),

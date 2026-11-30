@@ -237,6 +237,29 @@ class StateTests(unittest.TestCase):
             self.assertEqual(len(s.open_cards("a")), 1)
             self.assertTrue(f.exists())
 
+    def test_is_closed_uses_marker_only(self):
+        with temp_data_dir():
+            s = state.ProjectState("p")
+            cid = s.add_card({"session_id": "a"})
+            self.assertFalse(s.is_closed(cid))
+            (s.dir / "cards" / (cid + ".json")).unlink()  # unreadable card is not "closed"
+            self.assertFalse(s.is_closed(cid))
+            s.close_card(cid, "x")
+            self.assertTrue(s.is_closed(cid))
+            self.assertFalse(s.is_closed("../x"))
+
+    def test_has_session_checks_file_exists(self):
+        with temp_data_dir():
+            s = state.ProjectState("p")
+            self.assertFalse(s.has_session("a"))
+            s.put_session(sess("a"))
+            self.assertTrue(s.has_session("a"))
+            (s.dir / "sessions" / "a.json").write_text("{broken")  # unparsable still exists
+            self.assertTrue(s.has_session("a"))
+            s.remove_session("a")
+            self.assertFalse(s.has_session("a"))
+            self.assertFalse(s.has_session("../a"))
+
 
 if __name__ == "__main__":
     unittest.main()

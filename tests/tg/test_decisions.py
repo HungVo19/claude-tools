@@ -69,6 +69,29 @@ class DecisionTests(unittest.TestCase):
         for action in ("s2", "s9", "s-1", "s", "sx", "s01x"):
             self.assertIsNone(decisions.decision_for(self.pc, {"action": action}, self.bash), action)
 
+    def test_suggestion_regex_is_anchored(self):
+        for action in ("s0\n", "s01", "s0 ", "\ns0"):
+            self.assertIsNone(decisions.decision_for(self.pc, {"action": action}, self.bash),
+                              repr(action))
+            self.assertNotEqual(decisions.outcome_for({"action": action}), "allowed", repr(action))
+
+    def test_question_without_string_text_is_not_answerable(self):
+        ti = {"questions": [{"question": 5, "options": [{"label": "A"}]},
+                            {"question": "Real?", "options": [{"label": "B"}]}]}
+        card = {"kind": "question", "tool_input": ti}
+        out = decisions.decision_for(card, {"action": "answers", "answers": {"1": "B"}}, {})
+        self.assertEqual(dec(out)["updatedInput"]["answers"], {"Real?": "B"})
+        self.assertIsNone(decisions.decision_for(
+            card, {"action": "answers", "answers": {"0": "A", "1": "B"}}, {}))
+        from bridge import cards
+        self.assertEqual([qi for qi, _ in cards.valid_questions(ti)], [1])
+        _, markup = cards.question_card("0123456789ab", {"tool_input": ti})
+        datas = [r[0]["callback_data"] for r in markup["inline_keyboard"]]
+        self.assertFalse(any(d.endswith(":q0.0") or d.endswith(":t0") for d in datas), datas)
+        self.assertIn("0123456789ab:q1.0", datas)
+        self.assertEqual(cards.valid_questions({"questions": [{"question": 1}, "x"]}), [])
+        self.assertEqual(cards.valid_questions(None), [])
+
     def test_suggestion_without_suggestions_is_none(self):
         card = dict(self.pc, suggestions=[])
         self.assertIsNone(decisions.decision_for(card, {"action": "s0"}, self.bash))
