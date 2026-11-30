@@ -153,7 +153,7 @@ def pair(project, api, st, code, wait_seconds, allowed_user_id=None, clock=time.
     """Wait for `code` to arrive from a private chat. Returns (user_id, chat_id) or None."""
     if new_token:
         return _pair_new_token(api, code, wait_seconds, allowed_user_id, clock)
-    pl = lock.PollLock(paths.state_dir(paths.project_id(project.root)))
+    pl = lock.PollLock(state.state_for(project).dir)
     if pl.try_acquire():
         try:
             st.use_bot(bot_id(project.bot_token))  # this project may have had another bot
@@ -207,7 +207,7 @@ def cmd_add(argv, api_factory, read_secret, wait_seconds, cwd, out):
     print("Send this code to @%s in Telegram: %s" % (username or "your_bot", code), file=out)
     print("Waiting up to %d s..." % wait_seconds, file=out)
     project = config.Project(root, name, token, None)
-    st = state.ProjectState(paths.project_id(root))
+    st = state.state_for(project)
     if new_token:  # the offset is the OLD bot's: say so, so the first poll with the new one resets it
         st.remember_bot(bot_id(existing.bot_token))
     try:
@@ -267,7 +267,7 @@ def cmd_remove(api_factory, cwd, out):
         del cfg.projects[k]
     config.save(cfg)
     try:  # a bot linked here later starts from its own updates
-        state.ProjectState(paths.project_id(p.root)).reset_offset()
+        state.state_for(p).reset_offset()
     except OSError:
         pass
     print("Removed %s." % p.name, file=out)

@@ -544,10 +544,10 @@ class ProjectState:
         if p is None:
             return False
         p.parent.mkdir(parents=True, exist_ok=True)
-        tmp = p.with_name(p.name + ".tmp-%d" % os.getpid())
+        tmp = fsutil.tmp_path(p)
         try:
             tmp.write_bytes(text.encode("utf-8"))
-            os.replace(tmp, p)
+            fsutil.replace(tmp, p)
         finally:
             _unlink(tmp)
         return True
@@ -640,3 +640,10 @@ class ProjectState:
         for p in self._glob("sessions", "*.tmp-*"):
             if p.is_file() and _mtime(p) < now - HOUR:
                 _unlink(p)
+
+
+def state_for(project):
+    """The one state dir of a configured project, keyed by its configured root.
+    Every module goes through this, never through a cwd: a session in a non-git
+    subfolder matches its project by prefix, and must land where the leader reads."""
+    return ProjectState(paths.project_id(project.root))

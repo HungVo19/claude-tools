@@ -70,10 +70,14 @@ def is_batch(exe):
 def write_pending(job, name):
     """Puts the prompt where the new session's SessionStart hook will find it
     (under the data dir, which is user-only). Returns the path."""
-    from bridge import fsutil, paths
+    from bridge import config, fsutil, paths, state
     pid = job.get("project_id")
     if not (isinstance(pid, str) and _PROJECT_ID.fullmatch(pid)):
-        pid = paths.project_id(paths.project_root(job["project_dir"]))
+        project = config.find_project(job["project_dir"])  # the leader's dir, as the hook uses
+        if project is not None:
+            pid = state.state_for(project).dir.name
+        else:
+            pid = paths.project_id(paths.project_root(job["project_dir"]))
     p = paths.state_dir(pid) / "pending" / (name + ".txt")
     try:
         p.unlink()
@@ -88,7 +92,9 @@ def prepare(job, name):
     """(argv, env) for the job. Never puts the prompt on a batch file's command line."""
     cmd = command_for(job)
     pending = None
-    if len(cmd) == 2 and job.get("mode") == "new" and is_batch(cmd[0]):
+    # a prompt starting with '-' would be read as claude flags (--dangerously-skip-permissions)
+    if len(cmd) == 2 and job.get("mode") == "new" and (
+            is_batch(cmd[0]) or cmd[1].lstrip().startswith("-")):
         pending = write_pending(job, name)
         cmd = cmd[:1]
     return cmd, clean_env(os.environ, job.get("config_dir"), pending)

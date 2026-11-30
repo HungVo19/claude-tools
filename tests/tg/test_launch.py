@@ -176,6 +176,18 @@ class MainTests(unittest.TestCase):
         self.assertNotIn("CT_PENDING_PROMPT_FILE", kwargs["env"])  # a stray inherited one is dropped
         self.assertFalse((self.data / "0123456789ab" / "pending").exists())
 
+    def test_dash_prompt_never_becomes_a_flag(self):
+        for prompt in ("--dangerously-skip-permissions", "  -p hi", "-"):
+            job = write_job(self.tmp, prompt=prompt, project_id="0123456789ab")
+            with mock.patch("shutil.which", return_value="C:/bin/claude.exe"), \
+                    mock.patch("subprocess.call", return_value=0) as call:
+                self.assertEqual(launch.main(["--run", str(job)]), 0)
+            args, kwargs = call.call_args
+            self.assertEqual(args[0], ["C:/bin/claude.exe"], prompt)
+            pending = Path(kwargs["env"]["CT_PENDING_PROMPT_FILE"])
+            self.assertEqual(pending.read_text(encoding="utf-8"), prompt)
+            pending.unlink()
+
     def test_batch_claude_without_prompt_writes_nothing(self):
         job = write_job(self.tmp, prompt="", project_id="0123456789ab")
         with mock.patch("shutil.which", return_value="C:/npm/claude.cmd"), \

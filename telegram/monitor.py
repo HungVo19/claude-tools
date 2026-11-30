@@ -124,8 +124,8 @@ def find_session(cfg, ancestors=None, nearest_claude=None):
     if not anc or not isinstance(projects, dict):
         return None
     by_pair = {}
-    for root in projects:
-        st = state.ProjectState(paths.project_id(root))
+    for project in projects.values():
+        st = state.state_for(project)
         for s in st.all_sessions():
             by_pair.setdefault((s.get("claude_pid"), s.get("claude_start")), []).append((st, s))
     for pair in anc:

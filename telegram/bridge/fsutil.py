@@ -1,17 +1,40 @@
 """Small file helpers: atomic JSON writes, exclusive create, claim-by-rename."""
 import json
 import os
+import random
+import time
 import uuid
 from pathlib import Path
+
+REPLACE_TRIES = 10  # Windows refuses a rename over a file another process has open
+
+
+def tmp_path(path):
+    """A temp name next to path, unique per write (several threads may write one file)."""
+    path = Path(path)
+    return path.with_name(path.name + ".tmp-%d-%s" % (os.getpid(), uuid.uuid4().hex[:12]))
+
+
+def replace(src, dst):
+    """os.replace, retried on PermissionError: on Windows it fails (winerror 5) while
+    another process has dst open for reading. Raises after REPLACE_TRIES attempts."""
+    for i in range(REPLACE_TRIES):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if i == REPLACE_TRIES - 1:
+                raise
+            time.sleep(random.uniform(0.01, 0.05))
 
 
 def atomic_write_json(path, obj):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp-%d" % os.getpid())
+    tmp = tmp_path(path)
     try:
         tmp.write_text(json.dumps(obj), encoding="utf-8")
-        os.replace(tmp, path)
+        replace(tmp, path)
     finally:
         try:
             tmp.unlink()

@@ -8,7 +8,7 @@ import secrets
 import threading
 import time
 
-from . import cards, paths, proc, router, state, waiter
+from . import cards, proc, router, state, waiter
 from .fsutil import read_json
 from .lock import PollLock
 from .telegram_api import Api, TelegramError, bot_id
@@ -278,7 +278,7 @@ class BotWorker(threading.Thread):
         self.api_factory, self.watchdog = api_factory, watchdog
         self._wait = wait or stop.wait
         self._clock = clock
-        self.st = state.ProjectState(paths.project_id(project.root))
+        self.st = state.state_for(project)
         self.lk = PollLock(self.st.dir)
         self.watchdog_fired = threading.Event()
         self._done = threading.Event()

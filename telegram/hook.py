@@ -243,25 +243,27 @@ def _send_finished(st, project, session, api, text, markup):
 
 def _clear_elsewhere(cur_id, pid, start):
     """On clear: drop a stale session of the same claude process in another project."""
-    for root in config.load().projects:
-        other_id = paths.project_id(root)
-        if other_id == cur_id:
+    for project in config.load().projects.values():
+        other = state.state_for(project)
+        if other.dir.name == cur_id:
             continue
-        other = state.ProjectState(other_id)
         old = other.session_by_proc(pid, start)
         if old and old.get("session_id"):
-            other.end_session(old["session_id"], config.load().projects[root].chat_id)
+            other.end_session(old["session_id"], project.chat_id)
             for c in other.open_cards(old["session_id"]):
                 other.close_card(c["card_id"], "session cleared")
 
 
-def _write_session(st, p, sid, env, proc_info, source, cur_id):
+def _write_session(st, p, sid, env, proc_info, source, cur_id, secret=None):
+    """Register (or refresh) the session in one write. `secret`, from SessionStart,
+    goes into that same write: for a clear it is the new id's fresh secret, else
+    it is used when the session has none yet."""
     cfg_dir = Path(env["CLAUDE_CONFIG_DIR"]) if env.get("CLAUDE_CONFIG_DIR") \
         else Path.home() / ".claude"
     pid, start = proc_info
     existing = st.get_session(sid)
     # clear: a fresh secret, in the new id's very first write (never the old one)
-    fresh = secrets.token_hex(8) if source == "clear" else None
+    fresh = (secret or secrets.token_hex(8)) if source == "clear" else None
     if source == "clear" and start is not None:
         old = st.session_by_proc(pid, start)
         if old and old.get("session_id") != sid:
@@ -283,7 +285,7 @@ def _write_session(st, p, sid, env, proc_info, source, cur_id):
     session.update({
         "session_id": sid, "config_dir": str(cfg_dir), "account": accounts.account_label(cfg_dir),
         "cwd": p["cwd"], "claude_pid": pid, "claude_start": start,
-        "topic_id": topic, "reopen": reopen, "secret": fresh or prev.get("secret"),
+        "topic_id": topic, "reopen": reopen, "secret": fresh or prev.get("secret") or secret,
         "heartbeat": time.time(), "dead_seen_at": None,
         "last_nudge": 0 if source == "clear" else prev.get("last_nudge", 0),
         "title": title if isinstance(title, str) and title else None,
@@ -341,10 +343,21 @@ def _resume_text(st, sid):
 
 def _session_start(st, p, sid, env, proc_info, cur_id):
     source = p.get("source")
-    s = _write_session(st, p, sid, env, proc_info, source, cur_id)
+    # The secret goes into the session's one registration write. If that write
+    # fails, the context still carries the secret we tried to store: never one
+    # Claude didn't see.
+    try:
+        prev = st.get_session(sid) or {}
+    except Exception:
+        prev = {}
+    old = prev.get("secret") if source != "clear" else None
+    want = old if isinstance(old, str) and old else secrets.token_hex(8)
+    try:
+        s = _write_session(st, p, sid, env, proc_info, source, cur_id, secret=want)
+    except Exception:
+        s = {"secret": want}
     if not s.get("secret"):
-        s["secret"] = secrets.token_hex(8)
-        st.update_session(sid, secret=s["secret"])
+        s["secret"] = want
     if source in ("startup", "resume"):
         try:  # text sent while no session was open: the leader offers it to this one
             if st.orphans():
@@ -535,8 +548,8 @@ def main(stdin_text, env, api_factory=_default_api, proc_info=None):
         project = config.find_project(cwd)
         if project is None:
             return ""
-        cur_id = paths.project_id(paths.project_root(cwd))
-        st = state.ProjectState(cur_id)
+        st = state.state_for(project)  # the leader's dir, whatever folder the session is in
+        cur_id = st.dir.name
 
         def proc_pair():
             if proc_info is not None:
