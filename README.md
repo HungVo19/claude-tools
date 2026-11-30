@@ -1,12 +1,13 @@
 # claude-tools
 
-Three small add-ons for Claude Code. Install any or all of them with one installer.
+Four small add-ons for Claude Code. Install any or all of them with one installer.
 
 | Tool | What it does | Platforms |
 |---|---|---|
 | **notify** | Desktop notification when a session finishes or needs you (permission prompt, idle). On Windows, clicking it brings that session's terminal window to the front | Windows, macOS, Linux (needs `notify-send`) |
 | **statusline** | Status line: model, active account, 5h / 7d usage | all |
 | **switch** | `switch` command to swap Claude accounts (`~/.claude/.credentials.json`) | Windows, Linux (macOS keeps credentials in the Keychain) |
+| **telegram** | Telegram bot per project: notifications, and permission, question and plan cards you answer from your phone (`tg` command to set it up) | Windows, macOS, Linux |
 
 Requires Python 3. Each folder has its own README with details and test commands.
 
