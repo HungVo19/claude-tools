@@ -17,6 +17,7 @@ _SUGG = re.compile(r"s(0|[1-9][0-9]{0,3})")
 _OPTION = re.compile(r"q(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,3})")
 _TYPED = re.compile(r"t(0|[1-9][0-9]{0,3})")
 _PICK = re.compile(r"w(0|[1-9][0-9]{0,3})")
+_NEW = re.compile(r"n(0|[1-9][0-9]{0,3})")
 _PROMPTS = {"n": ("n", "Reply with your note:"), "pr": ("pr", "Reply with your feedback:")}
 
 
@@ -55,8 +56,8 @@ def _dispatch(st, project, cq, answer, api):
         return
     ref = st.get_record("refs", key)
     if ref is not None:
-        _ref(st, key, ref, action, m, answer, api)
-    elif action == "x" or _PICK.fullmatch(action):
+        _ref(st, project, key, ref, action, m, answer, api)
+    elif action == "x" or _PICK.fullmatch(action) or _NEW.fullmatch(action):
         answer("Expired")
     else:
         answer(CLOSED)
@@ -204,11 +205,20 @@ def _show_more(card, m, api):
         router.send(api, chat, thread, piece)
 
 
-# refs: "which session?" and orphan keyboards
+# refs: "which session?", orphan and /new account keyboards
 
-def _ref(st, key, ref, action, m, answer, api):
+def _ref(st, project, key, ref, action, m, answer, api):
     kind, uid, text = ref.get("type"), router._int(ref.get("update_id")), ref.get("text")
     chat, mid = router._d(m.get("chat")).get("id"), m.get("message_id")
+    if kind == "new":
+        from . import commands
+        done = commands.pick(st, project, key, ref, action)
+        if done is None:
+            answer(NOT_AVAILABLE)
+            return
+        answer(done)
+        router.call(api, "editMessageText", chat_id=chat, message_id=mid, text=done)
+        return
     if action == "x" and kind == "orphan":
         if uid is not None:
             st.remove_orphan(uid)
@@ -218,7 +228,16 @@ def _ref(st, key, ref, action, m, answer, api):
                     text=str(m.get("text") or "") + "\n\n→ Discarded")
         return
     if action == "n" and kind == "orphan":
-        answer("Not available yet (coming with /new)")
+        if uid is None or not isinstance(text, str):
+            answer(NOT_AVAILABLE)
+            return
+        from . import commands
+        st.del_record("refs", key)
+        st.remove_orphan(uid)
+        answer()
+        router.call(api, "editMessageText", chat_id=chat, message_id=mid,
+                    text=str(m.get("text") or "") + "\n\n→ New session")
+        commands.new_session(st, project, text, m, api)
         return
     pick = _PICK.fullmatch(action)
     sids = ref.get("sids") if isinstance(ref.get("sids"), list) else []

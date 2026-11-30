@@ -3,6 +3,7 @@ import time
 import unittest
 
 from bridge import cards, config, decisions, leader, paths, proc, router, state
+from bridge.callbacks import CLOSED
 from tests.tg.fakes import FakeApi, temp_data_dir
 
 USER, CHAT = 5, 77
@@ -373,20 +374,18 @@ class TextTests(unittest.TestCase):
             self.assertEqual(st.get_record("refs", ref)["type"], "orphan")
             self.assertEqual(inbox(st, "gone"), [])
 
-    def test_orphan_discard_and_new(self):
+    def test_orphan_discard(self):
         with temp_data_dir():
             project, cfg, st = setup()
             api = FakeApi()
             router.route(st, project, cfg, msg(1, "lost"), api)
             ref = sent(api)[0]["reply_markup"]["inline_keyboard"][0][0]["callback_data"].split(":")[0]
-            router.route(st, project, cfg, cb(2, ref + ":n"), api)
-            self.assertEqual(len(st.orphans()), 1)
-            router.route(st, project, cfg, cb(3, ref + ":x"), api)
+            router.route(st, project, cfg, cb(2, ref + ":x"), api)
             self.assertEqual(st.orphans(), [])
             self.assertIsNone(st.get_record("refs", ref))
-            router.route(st, project, cfg, cb(4, ref + ":x"), api)
-            self.assertEqual(answers(api), ["Not available yet (coming with /new)",
-                                            "Discarded", "Expired"])
+            router.route(st, project, cfg, cb(3, ref + ":x"), api)
+            router.route(st, project, cfg, cb(4, ref + ":n"), api)
+            self.assertEqual(answers(api), ["Discarded", "Expired", CLOSED])
 
     def test_pick_session_button_delivers(self):
         with temp_data_dir():
@@ -434,10 +433,8 @@ class TextTests(unittest.TestCase):
             add_session(st, "s1")
             api = FakeApi()
             router.route(st, project, cfg, msg(1, "/start"), api)
-            router.route(st, project, cfg, msg(2, "/new"), api)
             texts = [m["text"] for m in sent(api)]
             self.assertIn("proj", texts[0])
-            self.assertEqual(texts[1], "Not available yet")
             self.assertEqual(inbox(st, "s1"), [])
 
 

@@ -26,7 +26,6 @@ HELP = ("This bot relays your Claude Code sessions for %s.\n\n"
         "• Send text to reach a session: in its topic, as a reply to its messages, or "
         "here when only one session is open.\n"
         "• Tap the buttons on a card to answer Claude.")
-NOT_YET = "Not available yet"
 
 
 def _d(x):
@@ -132,14 +131,7 @@ def _pairing(st, cfg, m, api):
 
 
 def _command(st, project, cfg, m, api):
-    if m["text"].split()[0].split("@")[0].lower() == "/start":
-        reply(api, m, HELP % project.name)
-        return
-    try:
-        from . import commands
-    except ImportError:
-        reply(api, m, NOT_YET)
-        return
+    from . import commands
     commands.handle(st, project, cfg, m, api)
 
 
