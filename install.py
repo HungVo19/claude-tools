@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Install or uninstall claude-tools: notify, statusline, switch.
+"""Install or uninstall claude-tools: notify, statusline, switch, telegram.
 
     python install.py                      interactive menu
     python install.py notify statusline    install the named tools
     python install.py --all                install everything
     python install.py --uninstall [tools]  remove the named tools (default: all)
+    python install.py --uninstall --purge telegram   also delete telegram-data/
 
 Tools are copied to ~/.claude-tools/<tool>/ and wired into the settings.json of
 every Claude config dir found: ~/.claude, $CLAUDE_CONFIG_DIR, and the account
@@ -36,11 +37,15 @@ TOOLS = {
     "notify": "Desktop notification when a Claude Code session is waiting for you",
     "statusline": "Status line: model, account, 5h/7d usage",
     "switch": "'switch' command to swap Claude accounts",
+    "telegram": "Telegram bridge: session cards, replies and permission prompts on your phone",
 }
 # Commands containing these belong to us (old D:/claude-notify paths included, to migrate them).
 NOTIFY_MARKERS = ("/.claude-tools/notify/", "claude-notify/notify.")
 STATUSLINE_MARKERS = ("statusline.py",)
 NOTIFY_EVENTS = ("Stop", "Notification")
+TELEGRAM_MARKERS = ("/.claude-tools/telegram/",)
+TELEGRAM_EVENTS = ("SessionStart", "SessionEnd", "Stop", "Notification", "UserPromptSubmit",
+                   "PostToolUse", "PostToolUseFailure", "PermissionRequest")
 
 
 # ---------- settings.json helpers ----------
@@ -62,6 +67,9 @@ def config_dirs() -> list[Path]:
     return out
 
 
+_BACKED_UP: set[str] = set()  # settings.json paths already copied to .bak in this run
+
+
 def edit_settings(config_dir: Path, change) -> None:
     path = config_dir / "settings.json"
     try:
@@ -74,15 +82,23 @@ def edit_settings(config_dir: Path, change) -> None:
     if json.dumps(data, sort_keys=True) == before:
         print(f"  = {path} (no change)")
         return
-    if path.exists():
+    key = os.path.normcase(str(path))
+    if path.exists() and key not in _BACKED_UP:
         shutil.copy2(path, path.with_name("settings.json.bak"))
+    _BACKED_UP.add(key)
     path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     print(f"  + {path}")
 
 
-def is_ours(command: str, markers) -> bool:
-    command = command.replace("\\", "/")
-    return any(m in command for m in markers)
+def is_ours(hook, markers) -> bool:
+    """hook is a settings.json hook entry (dict) or a bare command string."""
+    if isinstance(hook, dict):
+        parts = [hook.get("command", "")] + list(hook.get("args") or [])
+        text = " ".join(p for p in parts if isinstance(p, str))
+    else:
+        text = str(hook or "")
+    text = text.replace("\\", "/")
+    return any(m in text for m in markers)
 
 
 def remove_hooks(data: dict, markers) -> None:
@@ -92,7 +108,7 @@ def remove_hooks(data: dict, markers) -> None:
     for event in list(hooks):
         groups = []
         for group in hooks[event]:
-            group["hooks"] = [h for h in group.get("hooks", []) if not is_ours(h.get("command", ""), markers)]
+            group["hooks"] = [h for h in group.get("hooks", []) if not is_ours(h, markers)]
             if group["hooks"]:
                 groups.append(group)
         if groups:
@@ -101,6 +117,25 @@ def remove_hooks(data: dict, markers) -> None:
             del hooks[event]
     if not hooks:
         del data["hooks"]
+
+
+def slots(data: dict, markers) -> dict:
+    """Per event, how many surviving groups precede our first group (so a re-install keeps its position)."""
+    out = {}
+    for event, groups in (data.get("hooks") or {}).items():
+        kept = 0
+        for g in groups:
+            hs = g.get("hooks", [])
+            if any(is_ours(h, markers) for h in hs):
+                out[event] = kept
+                break
+            kept += 1
+    return out
+
+
+def add_group(data: dict, event: str, group: dict, slot: int | None) -> None:
+    groups = data.setdefault("hooks", {}).setdefault(event, [])
+    groups.insert(len(groups) if slot is None else min(slot, len(groups)), group)
 
 
 def copy_files(tool: str, names: list[str]) -> Path:
@@ -162,10 +197,10 @@ def install_notify() -> None:
     hook = {"hooks": [{"type": "command", "command": notify_command(), "timeout": 15}]}
 
     def change(data):
+        at = slots(data, NOTIFY_MARKERS)
         remove_hooks(data, NOTIFY_MARKERS)
-        hooks = data.setdefault("hooks", {})
         for event in NOTIFY_EVENTS:
-            hooks.setdefault(event, []).append(json.loads(json.dumps(hook)))
+            add_group(data, event, json.loads(json.dumps(hook)), at.get(event))
 
     for d in config_dirs():
         edit_settings(d, change)
@@ -208,8 +243,49 @@ def uninstall_statusline() -> None:
 # ---------- switch ----------
 
 WIN_BIN = DEST / "bin"
-UNIX_LINK = HOME / ".local" / "bin" / "switch"
+UNIX_BIN = HOME / ".local" / "bin"
 PS_PATH = "$d = '{d}'; $p = [string][Environment]::GetEnvironmentVariable('Path', 'User'); $parts = $p -split ';' | Where-Object {{ $_ }}; "
+
+
+def add_shim(name: str, body: str, add_path: bool) -> None:
+    """Windows: write bin/<name>.cmd with text `body`. Unix: symlink ~/.local/bin/<name> to the path `body`."""
+    if WINDOWS:
+        WIN_BIN.mkdir(parents=True, exist_ok=True)
+        (WIN_BIN / f"{name}.cmd").write_text(body, encoding="ascii", newline="")
+        print(f"  + {WIN_BIN / (name + '.cmd')}")
+        if add_path:
+            run_ps(PS_PATH.format(d=WIN_BIN) +
+                   "if ($parts -notcontains $d) { [Environment]::SetEnvironmentVariable('Path', (($parts + $d) -join ';'), 'User'); "
+                   "'  + added ' + $d + ' to your PATH (open a new terminal)' }")
+    else:
+        link, target = UNIX_BIN / name, Path(body)
+        link.parent.mkdir(parents=True, exist_ok=True)
+        if link.is_symlink() or link.exists():
+            link.unlink()
+        link.symlink_to(target)
+        print(f"  + {link} -> {target}")
+        if str(link.parent) not in os.environ.get("PATH", "").split(os.pathsep):
+            print('  ! add to your shell profile: export PATH="$HOME/.local/bin:$PATH"')
+
+
+def remove_shim(name: str, touch_path: bool) -> None:
+    """Remove only this tool's shim; drop bin/ (and its PATH entry) once it is empty."""
+    if WINDOWS:
+        (WIN_BIN / f"{name}.cmd").unlink(missing_ok=True)
+        if WIN_BIN.is_dir() and not any(WIN_BIN.iterdir()):
+            WIN_BIN.rmdir()
+            if touch_path:
+                run_ps(PS_PATH.format(d=WIN_BIN) +
+                       "if ($parts -contains $d) { [Environment]::SetEnvironmentVariable('Path', (($parts | Where-Object { $_ -ne $d }) -join ';'), 'User'); "
+                       "'  - removed ' + $d + ' from your PATH' }")
+    else:
+        link = UNIX_BIN / name
+        if link.is_symlink():
+            link.unlink()
+
+
+def cmd_shim(tool: str, script: str) -> str:
+    return f'@{PY} "%~dp0..\\{tool}\\{script}" %*\r\n'
 
 
 def install_switch(add_path: bool) -> None:
@@ -217,33 +293,86 @@ def install_switch(add_path: bool) -> None:
         print("  ! note: on macOS Claude Code keeps credentials in the Keychain, not ~/.claude/.credentials.json,")
         print("    so 'switch' has nothing to swap there.")
     script = copy_files("switch", ["switch.py"]) / "switch.py"
-    if WINDOWS:
-        WIN_BIN.mkdir(parents=True, exist_ok=True)
-        (WIN_BIN / "switch.cmd").write_text(f'@{PY} "%~dp0..\\switch\\switch.py" %*\r\n', encoding="ascii")
-        print(f"  + {WIN_BIN / 'switch.cmd'}")
-        if add_path:
-            run_ps(PS_PATH.format(d=WIN_BIN) +
-                   "if ($parts -notcontains $d) { [Environment]::SetEnvironmentVariable('Path', (($parts + $d) -join ';'), 'User'); "
-                   "'  + added ' + $d + ' to your PATH (open a new terminal)' }")
-    else:
-        UNIX_LINK.parent.mkdir(parents=True, exist_ok=True)
-        if UNIX_LINK.is_symlink() or UNIX_LINK.exists():
-            UNIX_LINK.unlink()
-        UNIX_LINK.symlink_to(script)
-        print(f"  + {UNIX_LINK} -> {script}")
-        if str(UNIX_LINK.parent) not in os.environ.get("PATH", "").split(os.pathsep):
-            print(f'  ! add to your shell profile: export PATH="$HOME/.local/bin:$PATH"')
+    add_shim("switch", cmd_shim("switch", "switch.py") if WINDOWS else str(script), add_path)
 
 
-def uninstall_switch() -> None:
-    if WINDOWS:
-        shutil.rmtree(WIN_BIN, ignore_errors=True)
-        run_ps(PS_PATH.format(d=WIN_BIN) +
-               "if ($parts -contains $d) { [Environment]::SetEnvironmentVariable('Path', (($parts | Where-Object { $_ -ne $d }) -join ';'), 'User'); "
-               "'  - removed ' + $d + ' from your PATH' }")
-    elif UNIX_LINK.is_symlink():
-        UNIX_LINK.unlink()
+def uninstall_switch(touch_path: bool = True) -> None:
+    remove_shim("switch", touch_path)
     shutil.rmtree(DEST / "switch", ignore_errors=True)
+
+
+# ---------- telegram ----------
+
+DATA_DIR = DEST / "telegram-data"
+
+
+def real_python() -> str:
+    """The real interpreter, not a venv redirector, so the hook's parent process is claude."""
+    return Path(getattr(sys, "_base_executable", None) or sys.executable).as_posix()
+
+
+def current_sid() -> str | None:
+    # Never %USERNAME%: on a domain machine it can resolve to the computer account.
+    try:
+        out = subprocess.run(["whoami", "/user", "/fo", "csv", "/nh"], capture_output=True, text=True, timeout=15).stdout
+        sid = out.strip().split(",")[1].strip().strip('"')
+        return sid if sid.startswith("S-") else None
+    except (OSError, subprocess.SubprocessError, IndexError):
+        return None
+
+
+def ensure_data_dir() -> None:
+    if DATA_DIR.is_dir():
+        return
+    DATA_DIR.mkdir(parents=True)
+    if not WINDOWS:
+        DATA_DIR.chmod(0o700)
+        return
+    sid = current_sid()
+    if not sid:
+        print(f"  ! could not determine your SID; {DATA_DIR} keeps default permissions (it will hold your bot token)")
+        return
+    r = subprocess.run(["icacls", str(DATA_DIR), "/inheritance:r", "/grant:r", f"*{sid}:(OI)(CI)F"],
+                       capture_output=True, text=True)
+    if r.returncode:
+        print(f"  ! icacls failed on {DATA_DIR}; check its permissions")
+
+
+def install_telegram(add_path: bool) -> None:
+    code = DEST / "telegram"
+    shutil.rmtree(code, ignore_errors=True)  # code only; user data lives in telegram-data
+    shutil.copytree(REPO / "telegram", code, dirs_exist_ok=True,
+                    ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.env", "marketplace"))
+    ensure_data_dir()
+    if not WINDOWS:
+        (code / "tg.py").chmod((code / "tg.py").stat().st_mode | stat.S_IXUSR)
+    add_shim("tg", cmd_shim("telegram", "tg.py") if WINDOWS else str(code / "tg.py"), add_path)
+    python, script = real_python(), (code / "hook.py").as_posix()
+
+    def change(data):
+        at = slots(data, TELEGRAM_MARKERS)
+        remove_hooks(data, TELEGRAM_MARKERS)
+        for event in TELEGRAM_EVENTS:
+            entry = {"type": "command", "command": python, "args": [script],
+                     "timeout": 86400 if event == "PermissionRequest" else 15}
+            if event != "Stop":
+                entry["onFailure"] = "continue"
+            add_group(data, event, {"hooks": [entry]}, at.get(event))
+
+    for d in config_dirs():
+        edit_settings(d, change)
+
+
+def uninstall_telegram(purge: bool, touch_path: bool = True) -> None:
+    for d in config_dirs():
+        edit_settings(d, lambda data: remove_hooks(data, TELEGRAM_MARKERS))
+    remove_shim("tg", touch_path)
+    shutil.rmtree(DEST / "telegram", ignore_errors=True)
+    if purge:
+        shutil.rmtree(DATA_DIR, ignore_errors=True)
+        print(f"  - purged {DATA_DIR}")
+    elif DATA_DIR.is_dir():
+        print(f"  = kept {DATA_DIR} (use --purge to delete)")
 
 
 # ---------- main ----------
@@ -267,7 +396,8 @@ def main() -> None:
     parser.add_argument("tools", nargs="*", help=f"tools to (un)install: {', '.join(TOOLS)}")
     parser.add_argument("--all", action="store_true", help="install every tool")
     parser.add_argument("--uninstall", action="store_true", help="remove the named tools (all if none named)")
-    parser.add_argument("--no-path", action="store_true", help="don't change PATH (switch, Windows)")
+    parser.add_argument("--no-path", action="store_true", help="don't change PATH (switch/tg shims, Windows)")
+    parser.add_argument("--purge", action="store_true", help="with --uninstall telegram: also delete telegram-data/")
     args = parser.parse_args()
     unknown = [t for t in args.tools if t not in TOOLS]
     if unknown:
@@ -284,9 +414,16 @@ def main() -> None:
     for tool in dict.fromkeys(tools):
         print(f"\n{'Uninstalling' if uninstall else 'Installing'} {tool}")
         if uninstall:
-            {"notify": uninstall_notify, "statusline": uninstall_statusline, "switch": uninstall_switch}[tool]()
+            if tool == "switch":
+                uninstall_switch(not args.no_path)
+            elif tool == "telegram":
+                uninstall_telegram(args.purge, not args.no_path)
+            else:
+                {"notify": uninstall_notify, "statusline": uninstall_statusline}[tool]()
         elif tool == "switch":
             install_switch(not args.no_path)
+        elif tool == "telegram":
+            install_telegram(not args.no_path)
         else:
             {"notify": install_notify, "statusline": install_statusline}[tool]()
     print("\nDone. Restart open Claude Code sessions (or run /hooks once) to pick up the changes.")

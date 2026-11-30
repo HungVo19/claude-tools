@@ -18,12 +18,15 @@ if not isinstance(data, dict):
     data = {}
 
 # Only notify for the main conversation. Skip a hook that runs inside a subagent,
-# and a Stop while subagents are still running: Claude resumes when they finish.
-if data.get("agent_id"):
+# and a Stop while subagents, workflows or teammates are still running: Claude resumes when they finish.
+BUSY_TYPES = {"subagent", "workflow", "teammate"}
+skip = bool(data.get("agent_id")) or (data.get("hook_event_name") == "Stop" and any(
+    isinstance(t, dict) and t.get("type") in BUSY_TYPES and t.get("status") == "running"
+    for t in data.get("background_tasks") or []))
+if os.environ.get("CT_NOTIFY_DRY") == "1":  # test hook: print the decision, show nothing
+    print("skip" if skip else "notify")
     sys.exit(0)
-if data.get("hook_event_name") == "Stop" and any(
-        isinstance(t, dict) and t.get("type") == "subagent" and t.get("status") == "running"
-        for t in data.get("background_tasks") or []):
+if skip:
     sys.exit(0)
 
 project = os.path.basename(data.get("cwd") or "") or "Claude Code"

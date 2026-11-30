@@ -3,3 +3,8 @@ __pycache__/
 usage-cache*.json
 *.tmp
 *.bak
+projects.json
+telegram-data/
+backup.json
+.credentials.json
+*.env

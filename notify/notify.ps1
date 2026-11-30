@@ -8,10 +8,10 @@ $data = $null
 if ($raw) { $data = $raw | ConvertFrom-Json }
 
 # Only notify for the main conversation. Skip a hook that runs inside a subagent,
-# and a Stop while subagents are still running: Claude resumes when they finish.
+# and a Stop while subagents, workflows or teammates are still running: Claude resumes when they finish.
 if ($data -and $data.agent_id) { exit 0 }
 if ($data -and $data.hook_event_name -eq 'Stop' -and
-    @($data.background_tasks | Where-Object { $_.type -eq 'subagent' -and $_.status -eq 'running' }).Count -gt 0) { exit 0 }
+    @($data.background_tasks | Where-Object { @('subagent', 'workflow', 'teammate') -contains $_.type -and $_.status -eq 'running' }).Count -gt 0) { exit 0 }
 
 $project = 'Claude Code'
 if ($data -and $data.cwd) { $project = Split-Path -Leaf $data.cwd }

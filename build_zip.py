@@ -4,15 +4,15 @@ import zipfile
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent
-SKIP_DIRS = {".git", "dist", "__pycache__"}
-SKIP_NAMES = {"usage-cache.json"}
+SKIP_DIRS = {".git", "dist", "__pycache__", "telegram-data"}
+SKIP_NAMES = {"usage-cache.json", "projects.json", "backup.json", ".credentials.json"}
 
 out = REPO / "dist" / "claude-tools.zip"
 out.parent.mkdir(exist_ok=True)
 with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
     for path in sorted(REPO.rglob("*")):
         rel = path.relative_to(REPO)
-        if path.is_dir() or SKIP_DIRS & set(rel.parts) or path.name in SKIP_NAMES or path.suffix in {".bak", ".tmp"}:
+        if path.is_dir() or SKIP_DIRS & set(rel.parts) or path.name in SKIP_NAMES or path.suffix in {".bak", ".tmp", ".env"}:
             continue
         info = zipfile.ZipInfo.from_file(path, Path("claude-tools") / rel)
         if path.suffix in {".sh", ".py"}:
