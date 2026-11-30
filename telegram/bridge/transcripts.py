@@ -8,8 +8,10 @@ bad line or file is skipped, never raised.
 The scan runs on the leader's poll loop, so it is bounded: only a file's head
 (and, for this project's files, its last 64 KB) is read; a file whose cwd is
 in another project stops being read once that cwd is known; one file decides
-a whole folder; results are cached for 10 minutes; and a call stops after 3 s
-with what it has found (`partial`).
+a whole folder (unless the folder's name could belong to this project, since
+two cwds can share a folder name, or the folder was seen to be mixed); results
+are cached for 10 minutes (a root git could not determine is not); and a call
+stops after 3 s with what it has found (`partial`).
 """
 import json
 import os
@@ -29,7 +31,7 @@ TTL = 600
 BUDGET = 3.0
 
 _ROOTS = {}    # cwd -> (normalised project root key, stamp)
-_FOLDERS = {}  # projects/<folder> path -> (cwd of a file in it, stamp); a cache key, never decoded
+_FOLDERS = {}  # projects/<folder> path -> (cwd of a file in it, mixed, stamp); a cache key, never decoded
 _FILES = {}    # (path, size, mtime) -> (cwd, title or None when not read, sidechain, stamp)
 
 
@@ -55,9 +57,12 @@ def clear_cache():
 
 
 def _expire(now):
+    """Drops stale entries. Safe while another thread uses the caches (the
+    leader's poll loop and a hook's fallback poller can both scan)."""
     for cache in (_ROOTS, _FOLDERS, _FILES):
-        for k in [k for k, v in cache.items() if not 0 <= now - v[-1] <= TTL]:
-            del cache[k]
+        for k, v in list(cache.items()):
+            if not 0 <= now - v[-1] <= TTL:
+                cache.pop(k, None)
 
 
 def valid_session_id(sid):
@@ -160,7 +165,8 @@ def own_transcript(path):
         if ".." in raw.parts or raw.is_symlink():
             return None
         p = raw.resolve()
-        if p.suffix.lower() != ".jsonl" or not valid_session_id(p.stem) or not p.is_file()                 or p.parent.parent.name.lower() != "projects":
+        if p.suffix.lower() != ".jsonl" or not valid_session_id(p.stem) or not p.is_file() \
+                or p.parent.parent.name.lower() != "projects":
             return None
         acct = os.path.normcase(str(p.parent.parent.parent))
         for d in accounts.account_dirs():
@@ -211,15 +217,35 @@ def _key(root):
     return os.path.normcase(os.path.normpath(str(root)))
 
 
-def _root(cwd, now):
+def _root(cwd, now, memo=None):
     hit = _ROOTS.get(cwd)
-    if hit is None:
-        try:
-            hit = (_key(paths.project_root(cwd)), now)
-        except Exception:
-            hit = (None, now)
-        _ROOTS[cwd] = hit
-    return hit[0]
+    if hit is not None:
+        return hit[0]
+    if memo is not None and cwd in memo:
+        return memo[cwd]
+    try:
+        root, sure = paths.project_root_checked(cwd)
+        key = _key(root)
+    except Exception:
+        key, sure = None, False
+    if sure:
+        _ROOTS[cwd] = (key, now)
+    elif memo is not None:  # a fallback after a git timeout or failure: this scan only
+        memo[cwd] = key
+    return key
+
+
+def _encoded(root):
+    """The folder name Claude would use for `root` (non-alphanumerics become '-').
+    Only compared, never decoded."""
+    return re.sub(r"[^A-Za-z0-9]", "-", str(root)).lower()
+
+
+def _may_hold(folder, prefix):
+    """True when the folder's name could belong to a cwd under this project.
+    Different cwds can share a folder name ("a-b" and "a/b"), so such a folder
+    is never skipped because of another file's cwd."""
+    return bool(prefix) and folder.name.lower().startswith(prefix)
 
 
 def _file(p, size, mtime, matches, now):
@@ -242,9 +268,10 @@ def list_conversations(project_root, limit=5, offset=0, clock=time.monotonic):
     now = clock()
     _expire(now)
     want, out, seen, labels = _key(project_root), Found(), set(), {}
+    prefix, memo = _encoded(project_root), {}
 
     def matches(cwd):
-        return _root(cwd, now) == want
+        return _root(cwd, now, memo) == want
 
     for mtime, size, p, d in _candidates():
         if len(out) >= offset + limit:
@@ -255,7 +282,8 @@ def list_conversations(project_root, limit=5, offset=0, clock=time.monotonic):
         if p.stem in seen:
             continue  # the same conversation in another account folder: keep the newest
         folder = _FOLDERS.get(str(p.parent))
-        if folder is not None and not matches(folder[0]):
+        if folder is not None and not folder[1] and not matches(folder[0]) \
+                and not _may_hold(p.parent, prefix):
             continue
         try:
             cwd, title, side = _file(p, size, mtime, matches, now)
@@ -264,7 +292,9 @@ def list_conversations(project_root, limit=5, offset=0, clock=time.monotonic):
         if cwd is None:
             continue
         if folder is None:
-            _FOLDERS[str(p.parent)] = (cwd, now)
+            _FOLDERS[str(p.parent)] = (cwd, False, now)
+        elif not folder[1] and _root(cwd, now, memo) != _root(folder[0], now, memo):
+            _FOLDERS[str(p.parent)] = (folder[0], True, now)  # mixed: never skipped again
         if side or title is None or not matches(cwd):
             continue
         seen.add(p.stem)

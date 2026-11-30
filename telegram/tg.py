@@ -5,14 +5,17 @@ never taken from argv or printed.
 """
 import getpass
 import os
+import re
 import secrets
+import shutil
+import subprocess
 import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from bridge import config, lock, paths, state  # noqa: E402
-from bridge.telegram_api import Api, TelegramError  # noqa: E402
+from bridge.telegram_api import Api, TelegramError, bot_id  # noqa: E402
 
 USAGE = """usage: tg <command>
 
@@ -21,6 +24,9 @@ USAGE = """usage: tg <command>
   remove   unlink this project
   test     send a test message to this project's chat
 """
+
+TESTED_VERSION = "2.1.332"  # the newest Claude Code version this bridge was tested with
+VERSION_TIMEOUT = 5
 
 TOPICS_NOTE = ("Could not enable topics automatically; enable 'Topics' for the bot in "
                "@BotFather (Bot Settings) or replies will be used instead")
@@ -49,6 +55,20 @@ def _match(update, code, allowed_user_id):
         return None
     reject = allowed_user_id is not None and sender["id"] != allowed_user_id
     return sender["id"], chat["id"], reject
+
+
+class _MemOffset:
+    """An offset kept in memory: pairing a new token must not touch the offset
+    file, which a running worker still uses for the old bot."""
+
+    def __init__(self):
+        self.n = 0
+
+    def get_offset(self):
+        return self.n
+
+    def set_offset(self, n):
+        self.n = int(n)
 
 
 def _pair_direct(api, st, code, deadline, allowed_user_id, clock):
@@ -114,11 +134,29 @@ def _pair_via_leader(st, code, wait_seconds, allowed_user_id):
         st.set_pairing(None)
 
 
-def pair(project, api, st, code, wait_seconds, allowed_user_id=None, clock=time.monotonic):
+def _pair_new_token(api, code, wait_seconds, allowed_user_id, clock):
+    """Pairs a replacement token directly. The leader-file protocol can't be used:
+    the running worker polls the OLD token and would never see the code. The
+    code's update is confirmed at the end, so no worker routes it later."""
+    off = _MemOffset()
+    res = _pair_direct(api, off, code, clock() + wait_seconds, allowed_user_id, clock)
+    if res is not None:
+        try:
+            api.call("getUpdates", offset=off.get_offset(), timeout=0, allowed_updates=["message"])
+        except TelegramError:
+            pass
+    return res
+
+
+def pair(project, api, st, code, wait_seconds, allowed_user_id=None, clock=time.monotonic,
+         new_token=False):
     """Wait for `code` to arrive from a private chat. Returns (user_id, chat_id) or None."""
+    if new_token:
+        return _pair_new_token(api, code, wait_seconds, allowed_user_id, clock)
     pl = lock.PollLock(paths.state_dir(paths.project_id(project.root)))
     if pl.try_acquire():
         try:
+            st.use_bot(bot_id(project.bot_token))  # this project may have had another bot
             return _pair_direct(api, st, code, clock() + wait_seconds, allowed_user_id, clock)
         finally:
             pl.release()
@@ -136,13 +174,15 @@ def cmd_add(argv, api_factory, read_secret, wait_seconds, cwd, out):
         return 2
     root = paths.project_root(cwd)
     name = os.path.basename(root.rstrip("/\\")) or root
-    token = (read_secret("Bot token (from @BotFather): ") or "").strip()
+    # every whitespace character goes, also inside: a pasted token can carry a stray space
+    token = "".join((read_secret("Bot token (from @BotFather): ") or "").split())
     if not token:
         print("No token given.", file=out)
         return 1
     cfg = config.load()
     existing = next((p for k, p in cfg.projects.items() if _same(k, root)), None)
-    if existing is not None and existing.bot_token != token:
+    new_token = existing is not None and existing.bot_token != token
+    if new_token:
         if (read_secret("Project already linked. Type 'yes' to replace: ") or "").strip() != "yes":
             print("Aborted; nothing was changed.", file=out)
             return 1
@@ -169,7 +209,7 @@ def cmd_add(argv, api_factory, read_secret, wait_seconds, cwd, out):
     project = config.Project(root, name, token, None)
     st = state.ProjectState(paths.project_id(root))
     try:
-        res = pair(project, api, st, code, wait_seconds, cfg.allowed_user_id)
+        res = pair(project, api, st, code, wait_seconds, cfg.allowed_user_id, new_token=new_token)
     except PairAborted as e:
         print("%s Nothing was saved." % e, file=out)
         return 1
@@ -195,6 +235,8 @@ def cmd_add(argv, api_factory, read_secret, wait_seconds, cwd, out):
     cfg.projects[root] = project
     config.save(cfg)
     print("Paired with %s." % name, file=out)
+    if new_token:
+        print("Running sessions switch to the new bot within a minute.", file=out)
     return 0
 
 
@@ -227,6 +269,34 @@ def cmd_remove(api_factory, cwd, out):
     return 0
 
 
+def _version_tuple(v):
+    return tuple(int(x) for x in v.split("."))
+
+
+def claude_version():
+    """Claude Code's version ("2.1.345") from `claude --version`, or None."""
+    try:
+        exe = shutil.which("claude") or "claude"
+        r = subprocess.run([exe, "--version"], capture_output=True, text=True,
+                           timeout=VERSION_TIMEOUT, stdin=subprocess.DEVNULL)
+        m = re.search(r"(?<![\d.])(\d+)\.(\d+)\.(\d+)(?![\d.])", r.stdout or "")
+        return ".".join(m.groups()) if m else None
+    except Exception:
+        return None
+
+
+def version_note():
+    """A line when the installed Claude Code is newer than the tested one, else None."""
+    v = claude_version()
+    try:
+        if v and _version_tuple(v) > _version_tuple(TESTED_VERSION):
+            return ("Note: Claude Code %s is newer than the tested %s. If cards or replies "
+                    "misbehave, see telegram/README.md (Troubleshooting)." % (v, TESTED_VERSION))
+    except ValueError:
+        pass
+    return None
+
+
 def cmd_test(api_factory, cwd, out):
     p = config.find_project(cwd)
     if p is None or p.chat_id is None:
@@ -239,6 +309,9 @@ def cmd_test(api_factory, cwd, out):
         print("Test failed: %s" % _msg(e), file=out)
         return 1
     print("Test message sent.", file=out)
+    note = version_note()
+    if note:
+        print(note, file=out)
     return 0
 
 

@@ -6,7 +6,7 @@ from unittest import mock
 from bridge import config, fsutil, leader, lock, router
 from bridge.telegram_api import TelegramError
 from tests.tg.fakes import FakeApi, temp_data_dir
-from tests.tg.test_router import (DEAD, ME, add_card, add_session, held, inbox, msg, setup,
+from tests.tg.test_router import (DEAD, ME, add_card, add_session, cb, held, inbox, msg, setup,
                                   written)
 
 
@@ -63,7 +63,8 @@ class PollOnceTests(unittest.TestCase):
                 api = BumpApi(responses={"getUpdates": [[msg(10, "a")]]})
                 before = written(st)
                 self.assertEqual(leader.poll_once(project, cfg, api, lk, st), 0)
-                self.assertEqual(written(st), before)
+                # (offset_bot: which bot the offset belongs to, recorded before the poll)
+                self.assertEqual([w for w in written(st) if w != "offset_bot"], before)
                 self.assertEqual(st.get_offset(), 0)
                 self.assertEqual([c[0] for c in api.calls], ["getUpdates"])
             finally:
@@ -319,6 +320,92 @@ class BotWorkerTests(unittest.TestCase):
                 gate.set()
                 w.join(3)
             self.assertFalse(w.is_alive())
+
+    def test_watchdog_releases_stalled_leader(self):
+        with temp_data_dir():
+            project, cfg, st = setup()
+            gate = threading.Event()
+
+            def stalled(*a, **k):
+                gate.wait(5)  # a poll that never returns (sleep, hibernate, a hung socket)
+                return 0
+            stop = threading.Event()
+            with mock.patch.object(leader, "poll_once", stalled):
+                w = leader.BotWorker(project, lambda: cfg, stop, api_factory=lambda t: FakeApi(),
+                                     watchdog=1)
+                w.start()
+                try:
+                    self.assertTrue(self.wait_until(lambda: w.lk.held, 3))
+                    self.assertTrue(self.wait_until(w.watchdog_fired.is_set, 5))
+                    second = lock.PollLock(st.dir)
+                    self.assertTrue(second.try_acquire())
+                    second.release()
+                finally:
+                    stop.set()
+                    gate.set()
+                    w.join(3)
+            self.assertFalse(w.is_alive())
+
+
+class OrphanOfferTests(unittest.TestCase):
+    def test_orphans_offered_on_session_start(self):
+        import hook
+        from tests.tg.fakes import make_payload
+        from tests.tg.test_topic_lifecycle import setup_project
+        import json
+        import os
+        with temp_data_dir():
+            project, st = setup_project()
+            cfg = config.load()
+            api = FakeApi()
+            router.route(st, project, cfg, msg(1, "while you were away"), api)
+            router.route(st, project, cfg, msg(2, "and this"), api)
+            self.assertEqual(len(st.orphans()), 2)
+            p = make_payload("SessionStart", source="startup")
+            hook.main(json.dumps(p), {"CLAUDE_CONFIG_DIR": os.getcwd()},
+                      api_factory=lambda t: FakeApi(), proc_info=ME)
+            api = FakeApi()
+            leader.sweep(st, api, project=project)
+            offers = [p_ for m, p_ in api.calls if m == "sendMessage"]
+            self.assertEqual(len(offers), 1)
+            text = offers[0]["text"]
+            self.assertIn("while you were away", text)
+            self.assertIn("and this", text)
+            rows = offers[0]["reply_markup"]["inline_keyboard"]
+            labels = [r[0]["text"] for r in rows]
+            self.assertTrue(labels[0].startswith("Send to this session"), labels)
+            self.assertEqual(labels[-1], "Discard")
+            leader.sweep(st, api, project=project)  # offered once only
+            self.assertEqual(len([1 for m, _ in api.calls if m == "sendMessage"]), 1)
+            router.route(st, project, cfg, cb(3, rows[0][0]["callback_data"]), api)
+            self.assertEqual(inbox(st, p["session_id"]), ["and this", "while you were away"])
+            self.assertEqual(st.orphans(), [])
+
+    def test_offer_discard_and_no_offer_without_orphans(self):
+        import hook
+        from tests.tg.fakes import make_payload
+        from tests.tg.test_topic_lifecycle import setup_project
+        import json
+        import os
+        with temp_data_dir():
+            project, st = setup_project()
+            cfg = config.load()
+            p = make_payload("SessionStart", source="startup")
+            hook.main(json.dumps(p), {"CLAUDE_CONFIG_DIR": os.getcwd()},
+                      api_factory=lambda t: FakeApi(), proc_info=DEAD)  # its claude is gone
+            api = FakeApi()
+            leader.sweep(st, api, project=project)
+            self.assertEqual(api.calls, [])  # nothing waiting: nothing sent
+            router.route(st, project, cfg, msg(1, "lost"), api)
+            p2 = make_payload("SessionStart", source="startup")
+            hook.main(json.dumps(p2), {"CLAUDE_CONFIG_DIR": os.getcwd()},
+                      api_factory=lambda t: FakeApi(), proc_info=ME)
+            api = FakeApi()
+            leader.sweep(st, api, project=project)
+            rows = [p_ for m, p_ in api.calls if m == "sendMessage"][0]["reply_markup"]["inline_keyboard"]
+            router.route(st, project, cfg, cb(3, rows[-1][0]["callback_data"]), api)
+            self.assertEqual(st.orphans(), [])
+            self.assertEqual(inbox(st, p2["session_id"]), [])
 
 
 if __name__ == "__main__":

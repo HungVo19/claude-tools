@@ -524,6 +524,42 @@ class ConversationTests(unittest.TestCase):
         self.route(msg(2, "/continue"))
         self.assertIn("cut short", sent(self.api)[-1]["text"])
 
+    def partial(self, convs):
+        f = transcripts.Found(convs)
+        f.partial = True
+        return f
+
+    def test_partial_first_page_keeps_more(self):
+        lists = {0: self.partial([conv(i, self.cwd) for i in range(3)]),
+                 5: self.partial([conv(i, self.cwd) for i in range(5, 7)])}
+        self.listed.side_effect = lambda root, limit=5, offset=0: lists.get(offset, self.partial([]))
+        self.route(msg(1, "/resume"))
+        rows = self.last_markup()
+        self.assertEqual(rows[-1][0]["text"], "More ▸")  # the search was cut short: there may be more
+        ref = rows[0][0]["callback_data"][:12]
+        self.route(cb(2, ref + ":m"))
+        e = self.edits()[-1]
+        self.assertTrue(e["text"].endswith("(partial list)"))
+        self.assertEqual([r[0]["text"] for r in e["reply_markup"]["inline_keyboard"]][-1], "More ▸")
+
+    def test_later_empty_partial_page_says_so_and_offers_retry(self):
+        lists = {0: self.partial([conv(i, self.cwd) for i in range(3)])}
+        self.listed.side_effect = lambda root, limit=5, offset=0: lists.get(offset, self.partial([]))
+        self.route(msg(1, "/resume"))
+        ref = self.last_markup()[0][0]["callback_data"][:12]
+        self.route(cb(2, ref + ":m"))
+        e = self.edits()[-1]
+        self.assertIn("cut short", e["text"])
+        rows = e["reply_markup"]["inline_keyboard"]
+        self.assertEqual(rows[-1][0]["text"], "More ▸")
+        ref2 = rows[-1][0]["callback_data"][:12]
+        lists[5] = transcripts.Found([conv(5, self.cwd)])
+        self.route(cb(3, ref2 + ":m"))  # searched again at the same place
+        e = self.edits()[-1]
+        rec = self.st.get_record("refs", e["reply_markup"]["inline_keyboard"][0][0]["callback_data"][:12])
+        self.assertEqual([i["session_id"] for i in rec["items"]], ["sid-5"])
+        self.assertTrue(e["text"].endswith("(partial list)"))  # earlier pages were cut short
+
     def test_untitled_conversation_uses_id(self):
         self.convs = [conv(0, self.cwd, title="")]
         self.route(msg(1, "/continue"))

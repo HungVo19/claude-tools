@@ -117,9 +117,23 @@ def _save(st, session, **fields):
 _TOPIC_GONE = ("message thread not found", "topic_id_invalid", "topic_deleted")
 
 
+REOPEN_TRIES = 3  # failed reopens in a row before messages go to General meanwhile
+_NO_RIGHTS = ("not enough rights", "chat_admin_required")
+GENERAL = "general"
+
+
+def _no_rights(e):
+    code = getattr(e, "code", None)
+    desc = str(getattr(e, "description", "") or "").lower()
+    return code == 403 or (code == 400 and any(d in desc for d in _NO_RIGHTS))
+
+
 def _reopen(st, project, session, api):
-    """A live session's closed topic: reopen it. False while it is still closed
-    (any error but "already open" or "gone"): the next event tries again."""
+    """A live session's closed topic: reopen it. True when open again; False
+    while it is still closed (the next event tries again, and this event's
+    message is dropped); GENERAL when it stays closed but this event's message
+    should go to General instead: the bot lacks the rights, or this is the
+    REOPEN_TRIES-th failure in a row. The topic and its closed entry are kept."""
     topic = session["topic_id"]
     try:
         api.call("reopenForumTopic", chat_id=project.chat_id, message_thread_id=topic)
@@ -128,12 +142,19 @@ def _reopen(st, project, session, api):
         if any(d in desc for d in _TOPIC_GONE):
             topic = None  # the topic is gone: a new one is made
         elif "topic_not_modified" not in desc:  # not "already open": retry later
-            return False
+            return _reopen_failed(st, session, _no_rights(e))
     except Exception:
-        return False
+        return _reopen_failed(st, session, False)
     st.discard_closed_topic(session["topic_id"])  # open again: never deleted while in use
-    _save(st, session, topic_id=topic, reopen=False)
+    _save(st, session, topic_id=topic, reopen=False, reopen_failures=0)
     return True
+
+
+def _reopen_failed(st, session, no_rights):
+    n = session.get("reopen_failures")
+    n = (n if isinstance(n, int) and not isinstance(n, bool) and n > 0 else 0) + 1
+    _save(st, session, reopen_failures=n)
+    return GENERAL if no_rights or n >= REOPEN_TRIES else False
 
 
 def _topic(st, project, session, api):
@@ -142,7 +163,10 @@ def _topic(st, project, session, api):
     if topic is not None and st.topic_deleted(topic):
         _save(st, session, topic_id=None, reopen=False)
     elif topic is not None and (session.get("reopen") or st.topic_closed(topic)):
-        if not _reopen(st, project, session, api):
+        done = _reopen(st, project, session, api)
+        if done == GENERAL:
+            return None, True  # sent without a topic; the reopen is tried again next time
+        if not done:
             return None, False
         if session.get("topic_id") is not None:
             _rename(st, project, session, api, time.time())
@@ -273,18 +297,23 @@ def _write_session(st, p, sid, env, proc_info, source, cur_id):
 PENDING_ENV = "CT_PENDING_PROMPT_FILE"
 PENDING_ID_BASE = 9_000_000_000_000  # above any Telegram update id
 PENDING_MAX = 64 * 1024
+PROJECT_DIR_RE = re.compile(r"[0-9a-f]{12}")  # paths.project_id()
 
 
 def _pending_prompt(st, sid, env):
     """A /new prompt launch.py parked in a file (claude was a .cmd shim, whose
-    command line cmd.exe would parse). Read once, from inside the data dir only."""
+    command line cmd.exe would parse). Read once, and only from
+    <data dir>/<project id>/pending/<name>.txt: never any other data file."""
     raw = env.get(PENDING_ENV)
     if not raw:
         return
     try:
         f = Path(raw).resolve()
-        f.relative_to(paths.data_dir().resolve())
+        parts = f.relative_to(paths.data_dir().resolve()).parts
     except (OSError, ValueError, RuntimeError):
+        return
+    if len(parts) != 3 or not PROJECT_DIR_RE.fullmatch(parts[0]) or parts[1] != "pending" \
+            or not parts[2].lower().endswith(".txt") or not f.is_file():
         return
     try:
         with open(f, "rb") as fh:
@@ -316,6 +345,12 @@ def _session_start(st, p, sid, env, proc_info, cur_id):
     if not s.get("secret"):
         s["secret"] = secrets.token_hex(8)
         st.update_session(sid, secret=s["secret"])
+    if source in ("startup", "resume"):
+        try:  # text sent while no session was open: the leader offers it to this one
+            if st.orphans():
+                st.update_session(sid, offer_orphans=True)
+        except Exception:
+            pass
     if source == "startup":
         try:
             _pending_prompt(st, sid, env)

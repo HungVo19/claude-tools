@@ -809,9 +809,8 @@ class ReviewFixTests(unittest.TestCase):
             self.assertFalse(leader._topic_error(bad(desc)), desc)
         self.assertFalse(leader._topic_error(TelegramError("Too Many Requests", 429)))
 
-    def test_reopen_429_or_403_is_retried(self):
+    def test_reopen_429_or_500_is_retried(self):  # (403: test_hardening.ReopenFailureTests)
         for err in (TelegramError("Too Many Requests: retry after 5", 429),
-                    TelegramError("Forbidden: not enough rights", 403),
                     TelegramError("Internal Server Error", 500)):
             with self.subTest(code=err.code), temp_data_dir():
                 project, st = setup_project()

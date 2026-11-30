@@ -3,6 +3,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 import tg
 from bridge import config, lock, paths, state
@@ -30,6 +31,11 @@ class Base(unittest.TestCase):
         orig = tg.secrets.randbelow
         tg.secrets.randbelow = lambda n: int(self.code)
         self.addCleanup(setattr, tg.secrets, "randbelow", orig)
+        self.version = "2.1.332"  # never run the real claude
+        self.real_claude_version = getattr(tg, "claude_version", None)
+        p = mock.patch.object(tg, "claude_version", lambda: self.version, create=True)
+        p.start()
+        self.addCleanup(p.stop)
 
     def run_main(self, argv, api=None, secrets_=(TOKEN,), wait=1):
         api = api or FakeApi({"getMe": [{"username": "my_bot"}]})
@@ -251,6 +257,32 @@ class OtherCommands(Base):
         self.assertEqual(api.calls[0][1]["text"], "\U0001F514 Test message from claude-tools")
         api = FakeApi(fail_with=TelegramError("x", 400))
         self.assertEqual(self.run_main(["test"], api), 1)
+
+    def test_version_warning(self):
+        config.save(config.Config(42, {self.root: config.Project(self.root, "proj", TOKEN, 99)}))
+        self.assertEqual(tg.TESTED_VERSION, "2.1.332")
+        self.version = "2.1.400"
+        self.assertEqual(self.run_main(["test"], FakeApi()), 0)
+        self.assertIn("newer than the tested 2.1.332", self.text())
+        self.out = io.StringIO()
+        for v in ("2.1.332", "2.0.999", None):
+            self.version = v
+            self.assertEqual(self.run_main(["test"], FakeApi()), 0)
+        self.assertNotIn("newer", self.text())
+
+    def test_claude_version_parses_with_timeout(self):
+        calls = []
+
+        def fake_run(argv, **kw):
+            calls.append((argv, kw))
+            return mock.Mock(returncode=0, stdout="2.1.345 (Claude Code)\n", stderr="")
+        with mock.patch.object(tg.subprocess, "run", fake_run), \
+                mock.patch.object(tg.shutil, "which", return_value="C:/bin/claude.exe"):
+            self.assertEqual(self.real_claude_version(), "2.1.345")
+        self.assertEqual(calls[0][0], ["C:/bin/claude.exe", "--version"])
+        self.assertEqual(calls[0][1]["timeout"], 5)
+        with mock.patch.object(tg.subprocess, "run", side_effect=OSError("gone")):
+            self.assertIsNone(self.real_claude_version())
 
     def test_usage(self):
         self.assertEqual(self.run_main([]), 2)

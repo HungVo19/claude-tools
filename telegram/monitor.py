@@ -55,7 +55,7 @@ def _scrub(text):
     text = str(text)
     for tok in _TOKENS:
         if tok:
-            text = text.replace(tok, "bot***")
+            text = scrub(text, tok)
     return scrub(text, None)
 
 
@@ -117,8 +117,8 @@ def find_session(cfg, ancestors=None, nearest_claude=None):
     Walks our ancestors nearest first and takes the first one that has any
     session in a configured project (newest heartbeat among that one's). A
     claude nested in another session must never adopt the outer session, so the
-    walk stops at `nearest_claude` (the nearest claude-named ancestor) even when
-    that one has no session yet."""
+    walk stops at `nearest_claude` (the nearest ancestor that isn't a shell) even when
+    that one has no session yet. (`nearest_claude`: _claude_by_name.)"""
     anc = _own_ancestors() if ancestors is None else ancestors
     projects = getattr(cfg, "projects", None)
     if not anc or not isinstance(projects, dict):
@@ -157,12 +157,26 @@ def _load(cfg_loader):
     return new
 
 
+# Shells and terminal hosts that can sit between claude and this monitor, plus
+# Python launchers (py.exe, a venv's python.exe) that can start the monitor itself.
+_NOT_CLAUDE = {"bash", "sh", "zsh", "dash", "cmd", "powershell", "pwsh", "conhost", "env", "wsl",
+               "git-bash", "mintty", "py", "python", "python3", "pythonw"}
+
+
+def _base_name(name):
+    n = str(name or "").strip().lower()
+    return n[:-4] if n.endswith(".exe") else n
+
+
 def _claude_by_name(anc, names_fn):
-    """Nearest ancestor whose image name starts with 'claude', or None."""
+    """Nearest ancestor that is not a known shell or terminal host, or None.
+    Its name isn't checked further: an npm install runs claude as node.exe.
+    An ancestor whose name is unknown is skipped, never guessed."""
     try:
         names = names_fn() or {}
         for pid, st in anc:
-            if str(names.get(pid, "")).lower().startswith("claude"):
+            name = _base_name(names.get(pid))
+            if name and name not in _NOT_CLAUDE:
                 return (pid, st)
     except Exception:
         _log_exc("names")

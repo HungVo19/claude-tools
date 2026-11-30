@@ -23,18 +23,26 @@ def _normalise(p: str) -> str:
     return p
 
 
-def project_root(cwd: str) -> str:
-    """Main repo root for any folder or worktree of a git repo, else cwd itself."""
+def project_root_checked(cwd: str):
+    """(root, sure). `sure` is False when git timed out or failed in some other
+    way than "not a git repository": the cwd fallback may then be wrong, and a
+    cache must not keep it."""
     try:
         r = subprocess.run(
             ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
             cwd=cwd, capture_output=True, text=True, timeout=3)
         out = r.stdout.strip()
         if r.returncode == 0 and out:
-            return _normalise(os.path.dirname(os.path.normpath(out)))
+            return _normalise(os.path.dirname(os.path.normpath(out))), True
+        sure = "not a git repository" in (r.stderr or "").lower()
     except Exception:
-        pass
-    return _normalise(cwd)
+        sure = False
+    return _normalise(cwd), sure
+
+
+def project_root(cwd: str) -> str:
+    """Main repo root for any folder or worktree of a git repo, else cwd itself."""
+    return project_root_checked(cwd)[0]
 
 
 def project_id(root: str) -> str:

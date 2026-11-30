@@ -53,6 +53,8 @@ class Fixture(unittest.TestCase):
             self.root_calls.append(cwd)
             return self.roots.get(cwd, cwd.replace("\\", "/"))
         self.enterContext(mock.patch.object(paths, "project_root", side_effect=fake_root))
+        self.enterContext(mock.patch.object(paths, "project_root_checked",
+                                            side_effect=lambda cwd: (fake_root(cwd), True)))
         self.now = time.time()
         transcripts.clear_cache()
         self.addCleanup(transcripts.clear_cache)

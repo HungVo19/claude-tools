@@ -86,6 +86,38 @@ class InstallTest(unittest.TestCase):
         run_install(self.home, "--uninstall", "--purge", "telegram")
         self.assertFalse(data.exists())
 
+    def test_full_install_cycle(self):
+        foreign = {"theme": "dark",
+                   "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "echo foreign"}]}]}}
+        self.settings.write_text(json.dumps(foreign), encoding="utf-8")
+        r = run_install(self.home, "--all")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("telegram/hook.py", self.settings.read_text(encoding="utf-8"))
+        r = run_install(self.home, "--all")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        lines = [l for l in r.stdout.splitlines() if "settings.json" in l]
+        self.assertTrue(lines)
+        for l in lines:
+            self.assertIn("(no change)", l)
+        data = self.home / ".claude-tools" / "telegram-data"
+        (data / "projects.json").write_text("{}", encoding="utf-8")
+        r = run_install(self.home, "--uninstall")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        after = json.loads(self.settings.read_text(encoding="utf-8"))
+        text = json.dumps(after)
+        for word in ("telegram", "tg-bridge", "ct-local", "claude-tools"):
+            self.assertNotIn(word, text)
+        for key in ("enabledPlugins", "extraKnownMarketplaces", "statusLine"):
+            self.assertNotIn(key, after)
+        self.assertEqual(after, foreign)
+        self.assertNotIn("plugin", r.stdout)  # CT_SKIP_PLUGIN_CLI: no plugin CLI calls
+        self.assertTrue((data / "projects.json").exists())
+        self.assertFalse((self.home / ".claude-tools" / "telegram").exists())
+        r = run_install(self.home, "--uninstall", "--purge")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(data.exists())
+        self.assertEqual(json.loads(self.settings.read_text(encoding="utf-8")), foreign)
+
     @unittest.skipUnless(os.name == "nt", "bin/*.cmd shims are Windows-only")
     def test_switch_uninstall_keeps_tg_shim(self):
         run_install(self.home, "telegram", "switch")

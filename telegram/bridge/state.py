@@ -57,6 +57,19 @@ def _label(s):
                               + " " + str(s.get("session_id", ""))[:6]).strip()
 
 
+UNSURE_FOR = 300  # an unreadable or half-written session file counts as "in use" this long
+
+
+def _fresh(p, now):
+    """Modified within UNSURE_FOR (a file whose age can't be read counts as fresh)."""
+    try:
+        return now - p.stat().st_mtime < UNSURE_FOR
+    except FileNotFoundError:
+        return False  # gone meanwhile: it was a write that has finished
+    except OSError:
+        return True
+
+
 def _mtime(p):
     try:
         return p.stat().st_mtime
@@ -132,20 +145,26 @@ class ProjectState:
         self.remove_session(sid)
 
     def topic_in_use(self, topic_id):
-        """True when a session file names this topic, or when any session file
-        can't be read or is being replaced: unknown is never "free"."""
+        """True when a session file names this topic, or when a session file
+        can't be read or is being replaced: unknown is never "free". Such a file
+        counts only while it is fresh (UNSURE_FOR): one left behind by a crash
+        must not keep every ended topic open forever."""
         try:
             files = list((self.dir / "sessions").iterdir())
         except FileNotFoundError:
             return False
         except OSError:
             return True
+        now = time.time()
         for f in files:
             if f.name.endswith(".json"):
                 d = fsutil.read_json(f)
-                if not isinstance(d, dict) or d.get("topic_id") == topic_id:
+                if isinstance(d, dict):
+                    if d.get("topic_id") == topic_id:
+                        return True
+                elif _fresh(f, now):
                     return True
-            elif ".json.tmp-" in f.name:
+            elif ".tmp-" in f.name and _fresh(f, now):
                 return True
         return False
 
@@ -428,6 +447,10 @@ class ProjectState:
         return fsutil.create_exclusive(self.dir / "orphan" / _uname(update_id, ".json"),
                                        json.dumps(msg).encode("utf-8"))
 
+    def get_orphan(self, update_id):
+        d = fsutil.read_json(self.dir / "orphan" / _uname(update_id, ".json"))
+        return d if isinstance(d, dict) else None
+
     def remove_orphan(self, update_id):
         _unlink(self.dir / "orphan" / _uname(update_id, ".json"))
 
@@ -452,6 +475,20 @@ class ProjectState:
 
     def set_offset(self, n):
         fsutil.atomic_write_json(self.dir / "offset", int(n))
+
+    def use_bot(self, bot_id):
+        """The offset belongs to one bot. When the project now uses another one
+        (tg add with a new token), start over at 0: the new bot's update ids are
+        unrelated, and the old offset could confirm, and so drop, its updates.
+        A first call only records the bot."""
+        if not bot_id:
+            return
+        cur = fsutil.read_json(self.dir / "offset_bot")
+        if cur == bot_id:
+            return
+        if cur is not None:
+            self.set_offset(0)
+        fsutil.atomic_write_json(self.dir / "offset_bot", bot_id)
 
     # accounts
     def accounts(self):
@@ -569,3 +606,7 @@ class ProjectState:
             for p in entries:
                 if p.is_file() and _mtime(p) < limit:
                     _unlink(p)
+        # temp files a crash left behind mid-write (never a session file itself)
+        for p in self._glob("sessions", "*.tmp-*"):
+            if p.is_file() and _mtime(p) < now - HOUR:
+                _unlink(p)

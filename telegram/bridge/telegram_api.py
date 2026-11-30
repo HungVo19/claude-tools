@@ -1,7 +1,6 @@
 """Minimal Telegram Bot API client (stdlib only). Never leaks the bot token."""
 import json
 import re
-import socket
 import urllib.error
 import urllib.request
 
@@ -10,9 +9,15 @@ _TOKEN_RE = re.compile(r"bot\d+:[A-Za-z0-9_-]{30,}")
 
 def scrub(text, token):
     text = str(text)
-    if token:
-        text = text.replace(token, "bot***")
+    if token:  # the URL form first, so "bot<token>" becomes "bot***", not "botbot***"
+        text = text.replace("bot" + token, "bot***").replace(token, "bot***")
     return _TOKEN_RE.sub("bot***", text)
+
+
+def bot_id(token):
+    """The bot's numeric id (the part of the token before ':'), or None. Not secret."""
+    head = token.split(":", 1)[0] if isinstance(token, str) and ":" in token else ""
+    return head if head.isdigit() else None
 
 
 class TelegramError(Exception):

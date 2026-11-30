@@ -271,22 +271,31 @@ def continue_cmd(st, project, text, msg, api):
                                       router.button("Cancel", ref, "x")]})
 
 
-def _resume_page(st, project, offset):
-    """(text, markup) for one page of /resume with a new ref, or (text, None) when empty."""
+def _resume_page(st, project, offset, was_partial=False):
+    """(text, markup) for one page of /resume with a new ref, or (text, None) when
+    empty. A scan cut short (this one, or an earlier page's) marks the list as
+    partial and keeps "More ▸", since more may exist; an empty later page that
+    was cut short offers "More ▸" to search the same place again."""
     convs = transcripts.list_conversations(project.root, limit=PAGE + 1, offset=offset)
-    if not convs:
+    cut = getattr(convs, "partial", False)
+    partial = cut or was_partial
+    if not convs and (offset == 0 or not cut):
         return _none_text(project, convs) if offset == 0 else "No more conversations.", None
-    page, more = convs[:PAGE], len(convs) > PAGE
+    page, more = convs[:PAGE], len(convs) > PAGE or cut
     ref = secrets.token_hex(6)
-    st.put_record("refs", ref, {"type": "resume", "offset": offset, "created": time.time(),
+    st.put_record("refs", ref, {"type": "resume", "offset": offset if page else offset - PAGE,
+                                "partial": partial, "created": time.time(),
                                 "items": [{"session_id": c.session_id, "config_dir": c.config_dir,
                                            "cwd": c.cwd} for c in page]})
     now = time.time()
     rows = [router.button(_conv_label(c, now), ref, "r%d" % i) for i, c in enumerate(page)]
     if more:
         rows.append(router.button("More ▸", ref, "m"))
+    if not page:
+        return "No more conversations found yet (the search was cut short) — tap More ▸ " \
+               "to search again.", {"inline_keyboard": rows}
     text = "Reopen which conversation of %s?" % project.name
-    if getattr(convs, "partial", False):
+    if partial:
         text += " (partial list)"
     return text, {"inline_keyboard": rows}
 
@@ -319,7 +328,7 @@ def conversation_tap(st, project, key, ref, action):
         return done, done, None
     if action == "m":
         offset = ref.get("offset") if router._int(ref.get("offset")) is not None else 0
-        text, markup = _resume_page(st, project, max(0, offset) + PAGE)
+        text, markup = _resume_page(st, project, max(0, offset) + PAGE, ref.get("partial") is True)
         st.del_record("refs", key)
         return (None if markup else text), text, markup
     sid, config_dir = item.get("session_id"), item.get("config_dir")
@@ -346,7 +355,11 @@ def resume(st, project, sid, config_dir, cwd, text=""):
            "config_dir": None if _is_home(config_dir) else str(config_dir),
            "prompt": "", "session_id": sid, "created": time.time()}
     if text:
-        st.put_resume_text(sid, text[:PROMPT_MAX])
+        try:
+            st.put_resume_text(sid, text[:PROMPT_MAX])
+        except OSError:
+            return "⚠ Couldn't save your text for the resumed session, so it wasn't reopened. " \
+                   "Try /continue again."
     else:
         st.drop_resume_text(sid)  # never deliver an older, unclaimed text instead
     path = st.write_job(job)

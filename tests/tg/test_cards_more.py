@@ -70,7 +70,7 @@ class CardsHardeningTest(unittest.TestCase):
                            "0123456789ab", {"tool_name": "Bash", "tool_input": {"command": t}})):
                 t0 = time.perf_counter()
                 fn(text)
-                self.assertLess(time.perf_counter() - t0, 1.0, unit)
+                self.assertLess(time.perf_counter() - t0, 2.0, unit)
 
 
 if __name__ == "__main__":

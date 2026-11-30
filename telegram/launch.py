@@ -136,6 +136,10 @@ def main(argv):
         cmd, env = prepare(job, Path(argv[1]).stem)
     except (KeyError, TypeError, ValueError, OSError) as e:
         return _fail("Can't start Claude: %s" % e)
+    pending = env.get(PENDING_ENV)
+    if pending:
+        print("Your Telegram prompt will arrive once the session starts "
+              "(saved in %s for 1 h)." % pending, flush=True)
     try:
         signal.signal(signal.SIGINT, signal.SIG_IGN)  # Ctrl+C is for claude, not this wrapper
     except (ValueError, OSError):

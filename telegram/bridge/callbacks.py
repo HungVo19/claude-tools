@@ -230,6 +230,13 @@ def _ref(st, project, key, ref, action, m, answer, api):
         answer(done)
         router.call(api, "editMessageText", chat_id=chat, message_id=mid, text=done)
         return
+    if kind == "offer":
+        _offer(st, key, ref, action, m, answer, api)
+        return
+    if kind == "orphan" and action != "x" and uid is not None and st.get_orphan(uid) is None:
+        st.del_record("refs", key)  # sent or discarded from another message already
+        answer(CLOSED)
+        return
     if action == "x" and kind == "orphan":
         if uid is not None:
             st.remove_orphan(uid)
@@ -263,5 +270,42 @@ def _ref(st, project, key, ref, action, m, answer, api):
     if kind == "orphan":
         st.remove_orphan(uid)
     done = router.outcome_text(res, label)
+    answer(done)
+    router.call(api, "editMessageText", chat_id=chat, message_id=mid, text=done)
+
+
+def _offer(st, key, ref, action, m, answer, api):
+    """A tap on the orphan offer a new session got (leader._offer_orphans)."""
+    chat, mid = router._d(m.get("chat")).get("id"), m.get("message_id")
+    raw = ref.get("update_ids") if isinstance(ref.get("update_ids"), list) else []
+    uids = sorted(u for u in (router._int(x) for x in raw) if u is not None)
+    sid = ref.get("session_id")
+    if action == "x":
+        for u in uids:
+            st.remove_orphan(u)
+        st.del_record("refs", key)
+        answer("Discarded")
+        router.call(api, "editMessageText", chat_id=chat, message_id=mid,
+                    text=str(m.get("text") or "") + "\n\n→ Discarded")
+        return
+    if action != "s" or not isinstance(sid, str):
+        answer(NOT_AVAILABLE)
+        return
+    waiting = [(u, st.get_orphan(u)) for u in uids]
+    waiting = [(u, o["text"]) for u, o in waiting if o is not None and isinstance(o.get("text"), str)]
+    if not waiting:
+        st.del_record("refs", key)
+        answer(CLOSED)
+        return
+    results, label = [], None
+    for u, text in waiting:
+        res, label = router.deliver_text(st, sid, u, text)
+        if res == "closed":
+            answer("That session has closed")
+            return
+        st.remove_orphan(u)
+        results.append(res)
+    st.del_record("refs", key)
+    done = router.outcome_text("held" if "held" in results else "sent", label)
     answer(done)
     router.call(api, "editMessageText", chat_id=chat, message_id=mid, text=done)

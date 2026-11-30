@@ -4,13 +4,14 @@ poll_once() reads a batch and routes it; sweep() tidies cards whose waiting
 hook is gone; BotWorker is the monitor's long-running thread for one bot. The
 PermissionRequest hook also calls poll_once() itself when no leader exists.
 """
+import secrets
 import threading
 import time
 
-from . import paths, proc, router, state, waiter
+from . import cards, paths, proc, router, state, waiter
 from .fsutil import read_json
 from .lock import PollLock
-from .telegram_api import Api, TelegramError
+from .telegram_api import Api, TelegramError, bot_id
 
 ALLOWED_UPDATES = ["message", "callback_query"]
 ACQUIRE_EVERY = 3
@@ -38,6 +39,7 @@ def config_ok(cfg, project):
 
 def poll_once(project, cfg, api, lk, st, timeout=25):
     """One getUpdates batch. Returns how many updates were routed."""
+    st.use_bot(bot_id(getattr(api, "token", None)))
     updates = api.call("getUpdates", offset=st.get_offset(), timeout=timeout,
                        allowed_updates=ALLOWED_UPDATES)
     routed = 0
@@ -90,6 +92,7 @@ def sweep(st, api, now=None, project=None):
         if not st.open_cards(sid, main_only=True):
             st.release_held(sid)
     chat = getattr(project, "chat_id", None)
+    _offer_orphans(st, api, chat)
     _end_dead_sessions(st, chat, now)
     _close_ended_topics(st, api, chat, now)
     _delete_closed_topics(st, api, project, now)
@@ -97,6 +100,40 @@ def sweep(st, api, now=None, project=None):
     if now - _last_prune.get(key, 0) >= PRUNE_EVERY:
         _last_prune[key] = now
         st.prune(now)
+
+
+OFFER_SHOWN = 5  # orphan texts quoted in one offer
+OFFER_QUOTE = 300
+
+
+def _offer_orphans(st, api, chat_id):
+    """A session registered while text sent for no open session was waiting
+    (orphan/): offer that text to it, once, in one message with "send to this
+    session" and "discard" buttons (callbacks: the "offer" ref)."""
+    chat = router._int(chat_id)
+    for s in st.all_sessions():
+        sid = s.get("session_id")
+        if s.get("offer_orphans") is not True or not isinstance(sid, str):
+            continue
+        st.update_session(sid, offer_orphans=False)  # once, even when the send fails
+        orphans = sorted(st.orphans(), key=lambda o: o["update_id"])
+        if chat is None or not orphans or not router._live(s):
+            continue
+        ref = secrets.token_hex(6)
+        st.put_record("refs", ref, {"type": "offer", "session_id": sid,
+                                    "update_ids": [o["update_id"] for o in orphans]})
+        quotes = ["• " + cards._cut(str(o.get("text") or ""), OFFER_QUOTE) for o in orphans[:OFFER_SHOWN]]
+        if len(orphans) > OFFER_SHOWN:
+            quotes.append("… and %d more" % (len(orphans) - OFFER_SHOWN))
+        label = router.session_label(s)
+        text = cards._cut("📬 Sent while no session was open:\n%s\n\nSend %s to %s?" % (
+            "\n".join(quotes), "it" if len(orphans) == 1 else "them", label), 4096)
+        topic = router._int(s.get("topic_id"))
+        if topic is not None and (st.topic_closed(topic) or st.topic_deleted(topic)):
+            topic = None  # not reopened yet: General
+        rows = [router.button("Send to this session (%s)" % label, ref, "s"),
+                router.button("Discard", ref, "x")]
+        router.send(api, chat, topic, text, {"inline_keyboard": rows})
 
 
 ENDED_TEXT = "⏹ Session ended."
