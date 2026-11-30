@@ -107,7 +107,7 @@ New package `telegram/` in the repo. Code is installed to `~/.claude-tools/teleg
 | `launch.py` | Starts a `/new` session with a clean environment (§6.7) |
 | `tg.py` | User CLI: `tg add` (run inside a project), `tg remove`, `tg list`, `tg test` |
 | `bridge/` | Shared code: Telegram API client (`urllib`), locks and atomic files, routing, card rendering, redaction |
-| `marketplace/` | A local marketplace named `ct-local`, holding one plugin, `tg-bridge`, whose only content is the monitor. Its command points at the absolute installed `monitor.py`, so a stale plugin-cache copy can't run old code and no version bump is needed on re-install. The name avoids anything that looks like an official marketplace |
+| `marketplace/` | A local marketplace named `ct-local`, holding one plugin, `tg-bridge`, whose only content is the monitor. Its command runs the absolute installed `run-monitor.sh` (see §9), so a stale plugin-cache copy can't run old code and no version bump is needed on re-install. The name avoids anything that looks like an official marketplace |
 
 **Installer changes** (`install.py`):
 
@@ -369,4 +369,9 @@ What the built bridge does differently from the design above, or settles where t
 - **Pending-prompt route for `.cmd` claude.** When `claude` is an npm `.cmd` shim, cmd.exe would parse a `/new` prompt on its command line. `launch.py` then writes the prompt to `<data>/<project>/pending/<job>.txt` and the new session's `SessionStart` hook moves it to the inbox, so it arrives through the monitor once the session starts.
 - **Orphans offered to new sessions.** Text sent while no session was open is offered at each new session start (or resume) of the project until it is handled ("send to this session" or "discard"); each session gets the offer once.
 - **Recycling doesn't call `setMyName`.** `tg remove` unlinks the project, drops the bot's pending updates and resets the stored offset; the user renames the bot in @BotFather (`/setname`) before reusing it.
-- **Windows only for now.** Process identity and liveness (`proc.py`) are implemented only for Windows, so on macOS and Linux the monitor can't adopt a session and liveness checks fail. The README says so.
+- **The monitor runs through a launcher.** Claude Code caches the plugin, `monitors.json` included, and the installer skips the CLI when the plugin is already enabled, so a Python path baked into `monitors.json` would never be refreshed. The command is therefore `bash "<abs run-monitor.sh>"`; the installer rewrites `~/.claude-tools/telegram/run-monitor.sh` (LF, `exec "<python>" "<abs monitor.py>"`) on every run. The plugin is 1.1.0; an enabled 1.0.0 (which had the path baked in) is updated once with `claude plugin marketplace update` + `claude plugin update`.
+- **One state dir per project.** Every module builds a project's state with `state.state_for(project)`, keyed by the configured root, never by a cwd. A session in a non-git subfolder matches its project by prefix and must land where the leader reads.
+- **`CLAUDE_PROJECT_DIR` fallback (decision 17).** Outside git, `paths.project_root` returns `CLAUDE_PROJECT_DIR` when it is set and cwd is it or inside it, else cwd.
+- **Locked files.** On Windows `os.replace` fails while another process has the target open; every replace-based write retries up to 10 times (10–50 ms apart) before giving up. `SessionStart` stores the secret in the session's one registration write, and still prints the context with the secret it tried to store if that write fails.
+- **`/new` prompts starting with `-`** go through the pending-prompt route, so claude never reads them as flags.
+- **Windows only for now.** Process identity and liveness (`proc.py`) are implemented only for Windows, so on macOS and Linux the monitor can't adopt a session and liveness checks fail. The README says so, and the installer skips `telegram` on macOS and Linux (uninstalling still works).

@@ -11,7 +11,7 @@ Four Claude Code add-ons (`notify/`, `statusline/`, `switch/`, `telegram/`) plus
 - **Hooks must never block or fail a session.** Always exit 0, swallow errors, and stay well within the 15 s hook timeout.
 - **Waiter hooks.** Waiter hooks (the Telegram `PermissionRequest` hook) are the one exception to the 15 s limit. They must set an explicit `timeout`, enforce a shorter internal deadline, emit no decision on any error, never set `onFailure: "block"`, and still exit 0.
 - **Monitor rules.** No busy loops, socket timeouts everywhere, nothing on stdout except delivery lines, never print exceptions, exit when the parent `claude` process is gone.
-- **Line endings** are pinned in `.gitattributes`: `.sh`/`.py` use LF (a CRLF `install.sh` breaks on macOS/Linux), `.bat`/`.ps1` use CRLF.
+- **Line endings** are pinned in `.gitattributes`: `.sh`/`.py` use LF (a CRLF `install.sh` breaks on macOS/Linux), `.bat`/`.ps1`/`.cmd` use CRLF. Files the installer writes follow the same rule (`run-monitor.sh` LF, `tg.cmd`/`switch.cmd` CRLF).
 - Never commit `usage-cache.json`, `backup.json`, `.credentials.json`, `projects.json`, `telegram-data/`, `*.env` or anything else holding tokens or account data.
 
 ## Testing

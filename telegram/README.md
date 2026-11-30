@@ -105,7 +105,9 @@ Send text in a session's topic and it goes to that session. You can also reply t
 - **Trust and login dialogs are terminal-only.** "Do you trust this folder?" and sign-in prompts don't go through hooks, so they can't be answered from the phone. A session started with `/new` in a folder Claude Code hasn't trusted yet waits at that dialog.
 - **A `.cmd`-installed claude** (the npm install on Windows) can't safely take a prompt on its command line, so `/new` saves the prompt to a file and it arrives through the session's inbox once the session has started. The new tab says where it is saved.
 - **A card may land in General.** If the bot can't reopen a session's closed topic (no rights, or Telegram is throttling it), that message goes to General instead. A card sent while Telegram is briefly throttling the bot (HTTP 429) can also land there.
-- **Windows only, for now.** The bridge tells which Claude process a session belongs to, and whether it is still running, through Windows process APIs. On macOS and Linux those checks have no implementation yet, so the monitor never finds its session (replies are never delivered) and sessions can't be told alive from dead. Don't install it there.
+- **Multi-select questions:** the option buttons are single-tap, so for a question that takes several answers, type the answer as text instead.
+- **Conversations whose project folder was deleted** don't appear in `/resume`.
+- **Windows only, for now.** The bridge tells which Claude process a session belongs to, and whether it is still running, through Windows process APIs. On macOS and Linux those checks have no implementation yet, so the monitor never finds its session (replies are never delivered) and sessions can't be told alive from dead. The installer skips it there.
 
 ## Security
 
