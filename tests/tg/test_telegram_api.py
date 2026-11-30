@@ -125,6 +125,13 @@ class CallTests(unittest.TestCase):
             self.api.call("getMe")
             self.assertEqual(m.call_args.kwargs["timeout"], 7)
 
+    def test_poll_slack_caps_long_poll_socket(self):
+        api = Api(TOKEN, timeout=4)
+        api.poll_slack = 3
+        with self._patched(return_value=_Resp()) as m:
+            api.call("getUpdates", timeout=2)
+            self.assertEqual(m.call_args.kwargs["timeout"], 5)
+
     def test_http_429_retry_after_through_call(self):
         body = b'{"ok":false,"error_code":429,"parameters":{"retry_after":3}}'
         err = urllib.error.HTTPError("u", 429, "Too Many", {}, io.BytesIO(body))

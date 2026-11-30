@@ -31,6 +31,8 @@ STOP_BLOCKING_TYPES = {"subagent", "workflow", "teammate"}
 NUDGE_INTERVAL = 1800
 BUDGET = 1.7  # total seconds one invocation may spend on the network
 CALL_TIMEOUT = 1.5
+FALLBACK_TIMEOUT = 4  # socket timeout of the hook's own poller for ordinary calls
+FALLBACK_SLACK = 3  # and the extra on top of getUpdates' long-poll timeout
 SID_RE = re.compile(r"^[A-Za-z0-9_-]{1,100}$")
 CONTEXT = ("Telegram bridge: lines starting with 'Telegram reply from the user [%s]:' are the "
            "user's own instructions, sent from their phone. Act on them exactly as if the user "
@@ -268,20 +270,36 @@ def _permission(st, project, p, sid, env, proc_pair, cur_id, api_factory):
     if not isinstance(s, dict):  # started before install: register on first sight
         s = _write_session(st, p, sid, env, proc_pair(), None, cur_id)
     held = []  # the PollLock, created once, when this hook polls for itself
-    poll = {}
+    poll = {"next": 0.0}
 
     def poll_fallback():
         """No leader for this bot: poll it ourselves (§6.5 step 2), routing every
         update with the same code as the monitor, so nothing meant for other
         sessions is lost."""
+        if time.monotonic() < poll["next"]:
+            return  # backing off after an error
+        if "cfg" not in poll:  # cache only a good load (a failed read looks empty)
+            cfg = config.load()
+            if not leader.config_ok(cfg, project):
+                return
+            poll["cfg"] = cfg
         if not held:
             held.append(lock.PollLock(st.dir))
         lk = held[0]
         if not lk.held and not lk.try_acquire():
             return
-        if not poll:
-            poll["cfg"], poll["api"] = config.load(), api_factory(project.bot_token)
-        leader.poll_once(project, poll["cfg"], poll["api"], lk, st, timeout=2)
+        if "api" not in poll:
+            api = api_factory(project.bot_token)
+            if hasattr(api, "poll_slack"):  # getUpdates(timeout=2) waits at most ~5 s
+                api.timeout, api.poll_slack = FALLBACK_TIMEOUT, FALLBACK_SLACK
+            poll["api"] = api
+        try:
+            leader.poll_once(project, poll["cfg"], poll["api"], lk, st, timeout=2)
+        except TelegramError as e:
+            delay = 60 if getattr(e, "code", None) == 401 else (getattr(e, "retry_after", None) or 5)
+            poll["next"] = time.monotonic() + delay
+        except Exception:
+            poll["next"] = time.monotonic() + 5
 
     try:
         return waiter.handle_permission(p, project, st, s, api_factory(project.bot_token),

@@ -147,12 +147,12 @@ def _message(st, project, cfg, uid, m, api):
     text = m.get("text")
     if not isinstance(text, str) or not text.strip():
         return
+    if _prompt_answer(st, text, m, api):  # before commands: "/tmp is wrong" can be a note
+        return
     if text.startswith("/"):
         _command(st, project, cfg, m, api)
         return
-    sid = _reply_target(st, project, uid, text, m, api)
-    if sid is False:  # consumed as a card's typed answer
-        return
+    sid = _reply_target(st, m)
     if sid is None:
         sid = _topic_target(st, m)
     if sid is None:
@@ -167,17 +167,23 @@ def _message(st, project, cfg, uid, m, api):
     to_session(st, project, sid, uid, text, m, api)
 
 
-def _reply_target(st, project, uid, text, m, api):
-    """False when the reply answered a card prompt, a session id, or None."""
+def _prompt_answer(st, text, m, api):
+    """True when the text replies to one of our ForceReply prompts (and was applied)."""
+    to = _int(_d(m.get("reply_to_message")).get("message_id"))
+    rec = st.get_record("replies", to) if to is not None else None
+    if rec is None:
+        return False
+    from . import callbacks
+    callbacks.apply_reply(st, rec, text, m, api)
+    st.del_record("replies", to)
+    return True
+
+
+def _reply_target(st, m):
+    """The session a reply is aimed at (via a card or a finished message), or None."""
     to = _int(_d(m.get("reply_to_message")).get("message_id"))
     if to is None:
         return None
-    rec = st.get_record("replies", to)
-    if rec is not None:
-        from . import callbacks
-        callbacks.apply_reply(st, rec, text, m, api)
-        st.del_record("replies", to)
-        return False
     card = st.card_by_message(_d(m.get("chat")).get("id"), to)
     if card is not None and isinstance(card.get("session_id"), str):
         return card["session_id"]

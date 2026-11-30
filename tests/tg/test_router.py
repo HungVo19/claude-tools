@@ -256,6 +256,17 @@ class CallbackTests(unittest.TestCase):
             self.assertIsNone(st.get_record("replies", "4001"))
             self.assertEqual(inbox(st, "s1") + held(st, "s1"), [])
 
+    def test_slash_reply_to_prompt_is_the_note_not_a_command(self):
+        with temp_data_dir():
+            project, cfg, st = setup()
+            add_session(st, "s1")
+            cid = add_card(st, "s1")
+            api = FakeApi(responses={"sendMessage": [{"message_id": 4003}]})
+            router.route(st, project, cfg, cb(1, cid + ":n"), api)
+            router.route(st, project, cfg, msg(2, "/tmp is wrong", reply_to=4003), api)
+            self.assertEqual(st.read_claim(cid), {"action": "n", "text": "/tmp is wrong"})
+            self.assertNotIn("Not available yet", [m["text"] for m in sent(api)])
+
     def test_plan_feedback_prompt(self):
         with temp_data_dir():
             project, cfg, st = setup()

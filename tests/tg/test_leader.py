@@ -3,7 +3,7 @@ import time
 import unittest
 from unittest import mock
 
-from bridge import fsutil, leader, lock, router
+from bridge import config, fsutil, leader, lock, router
 from bridge.telegram_api import TelegramError
 from tests.tg.fakes import FakeApi, temp_data_dir
 from tests.tg.test_router import (DEAD, ME, add_card, add_session, held, inbox, msg, setup,
@@ -116,7 +116,15 @@ class SweepTests(unittest.TestCase):
             self.assertEqual(len(edits), 1)
             self.assertEqual(edits[0]["text"], "🔐 Bash\n\nls\n\n→ Answered at the terminal")
             self.assertNotIn("reply_markup", edits[0])
-            self.assertEqual(inbox(st, "s1"), ["held text"])  # release is unconditional here
+            # two main cards are still open: the text stays held (decision 14)
+            self.assertEqual(held(st, "s1"), ["held text"])
+            self.assertEqual(inbox(st, "s1"), [])
+            st.close_card(alive, "allowed")
+            leader.sweep(st, api)
+            self.assertEqual(held(st, "s1"), ["held text"])
+            st.close_card(unknown, "allowed")
+            leader.sweep(st, api)
+            self.assertEqual(inbox(st, "s1"), ["held text"])
 
     def test_sweep_releases_held_once_no_card_is_open(self):
         with temp_data_dir():
@@ -202,6 +210,89 @@ class BotWorkerTests(unittest.TestCase):
             w.join(3)
             self.assertFalse(w.is_alive())
             self.assertEqual([x for x in waits if x >= 1][:2], [60, 7])
+
+    def run_worker(self, project, loader, api, ticks=40, until=None):
+        """Runs a worker with a fake clock (every tick is a config reload) and a
+        fake wait; stops after `ticks` waits or once until() holds."""
+        stop = threading.Event()
+        t = [0.0]
+
+        def clock():
+            t[0] += 100.0
+            return t[0]
+        waits = []
+
+        def fake_wait(s):
+            waits.append(s)
+            if len(waits) >= ticks or (until and until()):
+                stop.set()
+            return stop.is_set()
+        w = leader.BotWorker(project, loader, stop, api_factory=lambda tok: api,
+                             wait=fake_wait, clock=clock)
+        w.start()
+        w.join(5)
+        stop.set()
+        w.join(2)
+        self.assertFalse(w.is_alive())
+        return waits
+
+    def test_bad_config_at_start_skips_polling_and_loses_nothing(self):
+        with temp_data_dir():
+            project, cfg, st = setup()
+            add_session(st, "s1")
+            seq = [config.Config(None, {}), RuntimeError("sharing violation"),
+                   config.Config(None, {})]
+
+            def loader():
+                if seq:
+                    item = seq.pop(0)
+                    if isinstance(item, Exception):
+                        raise item
+                    return item
+                return cfg
+            api = FakeApi(responses={"getUpdates": [[msg(10, "a")]]})
+            polled_while_bad = []
+            real = api.call
+
+            def call(method, **params):
+                if method == "getUpdates" and seq:
+                    polled_while_bad.append(params)
+                return real(method, **params)
+            api.call = call
+            self.run_worker(project, loader, api, until=lambda: inbox(st, "s1") == ["a"])
+            self.assertEqual(polled_while_bad, [])
+            self.assertEqual(inbox(st, "s1"), ["a"])
+
+    def test_transient_bad_reload_keeps_leading(self):
+        with temp_data_dir():
+            project, cfg, st = setup()
+            add_session(st, "s1")
+            seq = [cfg, config.Config(None, {}), RuntimeError("busy"), config.Config(None, {}),
+                   config.Config(None, {})]
+
+            def loader():
+                item = seq.pop(0) if seq else cfg
+                if isinstance(item, Exception):
+                    raise item
+                return item
+            batches = [[]] * 6 + [[msg(10, "late")]]
+            api = FakeApi(responses={"getUpdates": batches})
+            self.run_worker(project, loader, api, ticks=200,
+                            until=lambda: inbox(st, "s1") == ["late"])
+            self.assertEqual(inbox(st, "s1"), ["late"])
+
+    def test_project_removed_only_after_three_good_loads_without_it(self):
+        with temp_data_dir():
+            project, cfg, st = setup()
+            gone = config.Config(5, {})
+            calls = []
+
+            def loader():
+                calls.append(1)
+                return cfg if len(calls) in (1, 3) else gone  # good, gone, good, gone x3
+            waits = self.run_worker(project, loader, FakeApi(), ticks=500)
+            self.assertLess(len(waits), 500)  # the worker ended by itself
+            self.assertEqual(len(calls), 6)
 
     def test_watchdog_releases_hung_poll(self):
         with temp_data_dir():

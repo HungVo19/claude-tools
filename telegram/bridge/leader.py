@@ -18,9 +18,22 @@ RELOAD_EVERY = 60
 BACKOFF = 60
 MIN_LOOP = 0.2  # a poll that returns at once (no long-poll) must not spin
 PRUNE_EVERY = 60
+REMOVED_AFTER = 3  # good loads in a row without the project before a worker gives up
+_REMOVED = object()
 TERMINAL = "answered at the terminal"
 
 _last_prune = {}
+
+
+def config_ok(cfg, project):
+    """Poll only with a good config: a paired user and this project in it. A failed
+    read of projects.json looks like an empty Config, and routing with it would
+    ignore (and so lose) every update."""
+    try:
+        return (router._int(cfg.allowed_user_id) is not None
+                and isinstance(cfg.projects, dict) and project.root in cfg.projects)
+    except Exception:
+        return False
 
 
 def poll_once(project, cfg, api, lk, st, timeout=25):
@@ -70,9 +83,8 @@ def sweep(st, api, now=None):
             continue
         if st.close_card(c["card_id"], TERMINAL):
             _edit_terminal(api, c)
-        if isinstance(c.get("session_id"), str):
-            st.release_held(c["session_id"])
-    for sid in st.held_sessions():  # cards closed by a hook or the waiter itself
+    # held text waits until the session's LAST open main card is closed (decision 14)
+    for sid in st.held_sessions():
         if not st.open_cards(sid, main_only=True):
             st.release_held(sid)
     now = time.time() if now is None else now
@@ -133,28 +145,42 @@ class BotWorker(threading.Thread):
         self._quiet_until = 0.0
         self.lk.heartbeat()
 
-    def _reload(self, cfg, project, api):
+    def _reload(self):
+        """(cfg, project) for a good load; None to keep what we have (a failed or
+        partial read); _REMOVED after REMOVED_AFTER good loads without the project."""
         try:
             new = self.cfg_loader()
+            projects = getattr(new, "projects", None)
+            if router._int(getattr(new, "allowed_user_id", None)) is None \
+                    or not isinstance(projects, dict):
+                return None
+            p = projects.get(self.project.root)
+            if p is None:
+                self._missing += 1
+                return _REMOVED if self._missing >= REMOVED_AFTER else None
+            self._missing = 0
+            if not isinstance(getattr(p, "bot_token", None), str):
+                return None
+            return new, p
         except Exception:
-            return cfg, project, api
-        p = new.projects.get(self.project.root) if new is not None else None
-        if p is None:
-            return None, None, None  # project removed: stop leading this bot
-        if p.bot_token != project.bot_token:
-            api = self.api_factory(p.bot_token)
-        return new, p, api
+            return None
 
     def _loop(self):
-        cfg, project = self.cfg_loader(), self.project
-        api = self.api_factory(project.bot_token)
-        loaded = self._clock()
+        cfg, project, api, loaded = None, self.project, None, 0.0
+        self._missing = 0
         while not self.stop.is_set():
-            if self._clock() - loaded >= RELOAD_EVERY:
+            if cfg is None or self._clock() - loaded >= RELOAD_EVERY:
                 loaded = self._clock()
-                cfg, project, api = self._reload(cfg, project, api)
-                if project is None:
-                    return
+                got = self._reload()
+                if got is _REMOVED:
+                    return  # project removed from projects.json: stop leading this bot
+                if got is not None:
+                    if api is None or got[1].bot_token != project.bot_token:
+                        api = self.api_factory(got[1].bot_token)
+                    cfg, project = got
+            if cfg is None or not config_ok(cfg, project):
+                self._pause(1)  # no good config yet: don't poll, retry the load next tick
+                continue
             if not self.lk.held and not self.lk.try_acquire():
                 self._wait(ACQUIRE_EVERY)
                 continue

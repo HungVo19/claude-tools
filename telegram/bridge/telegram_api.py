@@ -29,6 +29,7 @@ class Api:
     def __init__(self, token, timeout=10):
         self.token = token
         self.timeout = timeout
+        self.poll_slack = 10  # socket timeout of a long poll = its timeout + this
 
     def _err(self, message, code=None, retry_after=None):
         return TelegramError(scrub(message, self.token), code, retry_after)
@@ -50,7 +51,7 @@ class Api:
 
     def call(self, method, **params):
         params = {k: v for k, v in params.items() if v is not None}
-        sock_timeout = params["timeout"] + 10 if "timeout" in params else self.timeout
+        sock_timeout = params["timeout"] + self.poll_slack if "timeout" in params else self.timeout
         failure = None
         try:
             req = urllib.request.Request(

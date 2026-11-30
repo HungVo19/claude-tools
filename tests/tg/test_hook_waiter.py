@@ -424,6 +424,71 @@ class WaiterTests(unittest.TestCase):
             self.assertTrue(other.try_acquire())
             other.release()
 
+    def tap_api(self, st, fail=None):
+        class BotApi(FakeApi):
+            def call(self, method, **params):
+                self.calls.append((method, params))
+                if method == "sendMessage":
+                    return {"message_id": 7}
+                if method == "getUpdates":
+                    if fail is not None:
+                        raise fail
+                    cards_ = st.open_cards("s1")
+                    if not cards_:
+                        return []
+                    return [{"update_id": 50, "callback_query": {
+                        "id": "q1", "from": {"id": 5}, "data": cards_[0]["card_id"] + ":a",
+                        "message": {"message_id": 7, "chat": {"id": 77, "type": "private"}}}}]
+                return {}
+        return BotApi()
+
+    def test_hook_fallback_does_not_cache_a_bad_config(self):
+        with temp_data_dir():
+            _, st, _ = setup()
+            api = self.tap_api(st)
+            real = config.load
+            n = []
+
+            def flaky_load():  # call 1 is find_project; call 2 is the fallback's first load
+                n.append(1)
+                return config.Config(None, {}) if len(n) == 2 else real()
+            with mock.patch.object(waiter, "MAIN_DEADLINE", 4), \
+                    mock.patch.object(config, "load", flaky_load):
+                out = hook.main(json.dumps(fixture("permission_bash.json")),
+                                {"CLAUDE_CONFIG_DIR": os.getcwd()},
+                                api_factory=lambda token: api, proc_info=ME)
+            self.assertNotEqual(out, "")
+            self.assertEqual(json.loads(out)["hookSpecificOutput"]["decision"],
+                             {"behavior": "allow"})
+            self.assertGreaterEqual(len(n), 3)  # the bad load was retried, not cached
+
+    def test_hook_fallback_backs_off_on_errors(self):
+        with temp_data_dir():
+            _, st, _ = setup()
+            api = self.tap_api(st, fail=TelegramError("down", 500))
+            with mock.patch.object(waiter, "MAIN_DEADLINE", 3):
+                out = hook.main(json.dumps(fixture("permission_bash.json")),
+                                {"CLAUDE_CONFIG_DIR": os.getcwd()},
+                                api_factory=lambda token: api, proc_info=ME)
+            self.assertEqual(out, "")
+            self.assertEqual([c[0] for c in api.calls].count("getUpdates"), 1)
+
+    def test_hook_fallback_api_has_short_socket_timeouts(self):
+        with temp_data_dir():
+            _, st, _ = setup()
+            made = []
+
+            def factory(token):
+                a = self.tap_api(st)
+                a.timeout, a.poll_slack = 1.5, 10
+                made.append(a)
+                return a
+            hook.main(json.dumps(fixture("permission_bash.json")),
+                      {"CLAUDE_CONFIG_DIR": os.getcwd()}, api_factory=factory, proc_info=ME)
+            pollers = [a for a in made if "getUpdates" in [c[0] for c in a.calls]]
+            self.assertEqual(len(pollers), 1)
+            self.assertEqual((pollers[0].timeout, pollers[0].poll_slack), (4, 3))
+
     def test_hook_does_not_poll_while_a_leader_holds_the_lock(self):
         with temp_data_dir():
             _, st, _ = setup()
