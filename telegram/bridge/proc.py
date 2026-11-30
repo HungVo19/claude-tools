@@ -70,6 +70,26 @@ def _parent_map():
     return out
 
 
+def _walk(pid, parents, start_fn, depth):
+    """Follow parents upward. Stop when a parent is missing, repeated, or started
+    after its child (its pid was reused by an unrelated process)."""
+    out = []
+    cur = pid
+    child_start = start_fn(pid)
+    seen = {pid}
+    for _ in range(depth):
+        cur = parents.get(cur)
+        if not cur or cur in seen:
+            break
+        seen.add(cur)
+        st = start_fn(cur)
+        if st is None or (child_start is not None and st >= child_start):
+            break
+        out.append((cur, st))
+        child_start = st
+    return out
+
+
 def ancestors(pid, depth=12):
     """(pid, start) pairs from the parent upward."""
     if not _WIN:
@@ -78,16 +98,4 @@ def ancestors(pid, depth=12):
         parents = _parent_map()
     except Exception:
         return []
-    out = []
-    cur = pid
-    seen = {pid}
-    for _ in range(depth):
-        cur = parents.get(cur)
-        if not cur or cur in seen:
-            break
-        seen.add(cur)
-        st = start_time(cur)
-        if st is None:
-            break
-        out.append((cur, st))
-    return out
+    return _walk(pid, parents, start_time, depth)
