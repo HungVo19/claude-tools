@@ -349,12 +349,124 @@ def ensure_data_dir() -> None:
     marker.write_text("", encoding="ascii")
 
 
+# ---------- telegram plugin (runs monitor.py once per session) ----------
+
+MARKETPLACE, PLUGIN = "ct-local", "tg-bridge"
+PLUGIN_ID = f"{PLUGIN}@{MARKETPLACE}"
+CLI_TIMEOUT = 60
+_CLI_WARNED = False  # "claude not on PATH" is printed once per run
+
+
+def fill_monitor_template(code: Path) -> None:
+    """Point the installed plugin's monitor at the installed monitor.py (the repo copy keeps the {{...}} template)."""
+    path = code / "marketplace" / PLUGIN / "monitors" / "monitors.json"
+    python = real_python()
+    if " " in python:
+        python = f'"{python}"'
+    monitors = json.loads(path.read_text(encoding="utf-8"))
+    for m in monitors:
+        m["command"] = m["command"].replace("{{PYTHON}}", python).replace("{{MONITOR}}", (code / "monitor.py").as_posix())
+    path.write_text(json.dumps(monitors, indent=2) + "\n", encoding="utf-8")
+
+
+def _cli_env(config_dir: Path) -> dict:
+    """Environment for the claude CLI acting on config_dir, minus the variables that mark a nested session."""
+    env = {k: v for k, v in os.environ.items() if k != "CLAUDECODE" and not k.startswith("CLAUDE_CODE_")}
+    if os.path.normcase(os.path.abspath(config_dir)) == os.path.normcase(os.path.abspath(HOME / ".claude")):
+        env.pop("CLAUDE_CONFIG_DIR", None)
+    else:
+        env["CLAUDE_CONFIG_DIR"] = str(config_dir)
+    return env
+
+
+def _claude() -> str | None:
+    """Path of the claude CLI, or None when tests skip it or it is missing (warned once per run)."""
+    global _CLI_WARNED
+    if os.environ.get("CT_SKIP_PLUGIN_CLI") == "1":  # tests: never touch real plugin records
+        return None
+    exe = shutil.which("claude")
+    if not exe and not _CLI_WARNED:
+        _CLI_WARNED = True
+        print("  ! 'claude' not found on PATH; the Telegram monitor plugin was not (un)registered."
+              " Re-run the installer once claude is installed.")
+    return exe
+
+
+def _cli(exe: str, config_dir: Path, *args: str) -> subprocess.CompletedProcess:
+    """Run one claude CLI command. Raises OSError/SubprocessError; never waits on a prompt."""
+    return subprocess.run([exe, *args], env=_cli_env(config_dir), stdin=subprocess.DEVNULL, capture_output=True,
+                          text=True, encoding="utf-8", errors="replace", timeout=CLI_TIMEOUT)
+
+
+def _last_line(r: subprocess.CompletedProcess) -> str:
+    lines = ((r.stderr or "") + "\n" + (r.stdout or "")).strip().splitlines()
+    return lines[-1].strip() if lines else f"exit code {r.returncode}"
+
+
+def _cli_ok(exe: str, config_dir: Path, *args: str) -> str:
+    r = _cli(exe, config_dir, *args)
+    if r.returncode != 0:
+        raise subprocess.SubprocessError(_last_line(r))
+    return r.stdout or ""
+
+
+def _json_list(out: str) -> list:
+    """The JSON array in a --json output, tolerating notice lines around it. Raises ValueError."""
+    data = json.loads(out[out.find("["):out.rfind("]") + 1]) if "[" in out else []
+    if not isinstance(data, list):
+        raise ValueError("unexpected --json output")
+    return data
+
+
+def _same_path(a: str, b: Path) -> bool:
+    return os.path.normcase(os.path.normpath(a)) == os.path.normcase(os.path.normpath(str(b)))
+
+
+def register_plugin(config_dir: Path) -> None:
+    """Add the ct-local marketplace and install tg-bridge in config_dir, unless already installed and enabled."""
+    exe = _claude()
+    if not exe:
+        return
+    source = DEST / "telegram" / "marketplace"
+    try:
+        plugins = _json_list(_cli_ok(exe, config_dir, "plugin", "list", "--json"))
+        if any(isinstance(p, dict) and p.get("id") == PLUGIN_ID and p.get("enabled") is True for p in plugins):
+            return
+        for m in _json_list(_cli_ok(exe, config_dir, "plugin", "marketplace", "list", "--json")):
+            if isinstance(m, dict) and m.get("name") == MARKETPLACE and not _same_path(str(m.get("path", "")), source):
+                _cli_ok(exe, config_dir, "plugin", "marketplace", "remove", MARKETPLACE)  # added from another folder
+        _cli_ok(exe, config_dir, "plugin", "marketplace", "add", str(source))  # a no-op when already added here
+        _cli_ok(exe, config_dir, "plugin", "install", "--scope", "user", PLUGIN_ID)
+    except (OSError, ValueError, TypeError, subprocess.SubprocessError) as e:
+        print(f"  ! plugin {PLUGIN} not registered in {config_dir}: {e}")
+        return
+    print(f"  + plugin {PLUGIN} in {config_dir}")
+
+
+def unregister_plugin(config_dir: Path) -> None:
+    """Uninstall tg-bridge and remove the ct-local marketplace from config_dir; already gone is fine."""
+    exe = _claude()
+    if not exe:
+        return
+    for args in (("plugin", "uninstall", "--scope", "user", PLUGIN_ID),
+                 ("plugin", "marketplace", "remove", MARKETPLACE)):
+        try:
+            r = _cli(exe, config_dir, *args)
+            if r.returncode == 0 or "not found" in (r.stdout or "") + (r.stderr or ""):
+                continue  # removed, or was never there
+            msg = _last_line(r)
+        except (OSError, subprocess.SubprocessError) as e:
+            msg = str(e)
+        print(f"  ! {' '.join(args)} failed in {config_dir}: {msg}")
+
+
 def install_telegram(add_path: bool) -> None:
     code = DEST / "telegram"
     shutil.rmtree(code, ignore_errors=True)  # code only; user data lives in telegram-data
     shutil.copytree(REPO / "telegram", code, dirs_exist_ok=True,
-                    ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.env", "marketplace", "projects.json",
-                                                "backup.json", ".credentials.json", "telegram-data"))
+                    ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.env", "projects.json", "backup.json",
+                                                ".credentials.json", "telegram-data"))
+    fill_monitor_template(code)
     ensure_data_dir()
     if not WINDOWS:
         (code / "tg.py").chmod((code / "tg.py").stat().st_mode | stat.S_IXUSR)
@@ -373,11 +485,13 @@ def install_telegram(add_path: bool) -> None:
 
     for d in config_dirs():
         edit_settings(d, change)
+        register_plugin(d)  # after the settings edit, so our .bak holds the user's original
 
 
 def uninstall_telegram(purge: bool, touch_path: bool = True) -> None:
     for d in config_dirs():
         edit_settings(d, lambda data: remove_hooks(data, TELEGRAM_MARKERS))
+        unregister_plugin(d)
     remove_shim("tg", touch_path)
     shutil.rmtree(DEST / "telegram", ignore_errors=True)
     if purge:

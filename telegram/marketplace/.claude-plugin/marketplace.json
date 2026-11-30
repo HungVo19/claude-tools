@@ -1,0 +1,1 @@
+{"name": "ct-local", "owner": {"name": "claude-tools"}, "plugins": [{"name": "tg-bridge", "source": "./tg-bridge", "description": "Telegram bridge session monitor (claude-tools)"}]}
