@@ -195,7 +195,7 @@ class PluginTest(unittest.TestCase):
 
         def edit(d, change):
             order.append(("settings", str(d)))
-            real_edit(d, change)
+            return real_edit(d, change)
 
         def run(argv, **kw):
             order.append(("cli", " ".join(a for a in argv[1:] if not a.startswith("-"))))
@@ -225,11 +225,100 @@ class PluginTest(unittest.TestCase):
             self.install.register_plugin(self.claude)
         self.assertEqual(cli.verbs(), ["plugin list"])
 
-    def test_register_plugin_reinstalls_when_disabled(self):
+    def test_register_plugin_reenables_when_disabled(self):
         cli = FakeCli(plugins=[{"id": PLUGIN_ID, "scope": "user", "enabled": False}])
+        out = __import__("io").StringIO()
+        with self.patched(cli), __import__("contextlib").redirect_stdout(out):
+            self.install.register_plugin(self.swap)
+        self.assertEqual(cli.verbs(), ["plugin list", "plugin enable"])
+        self.assertIn(PLUGIN_ID, cli.calls[1][0])
+        self.assertEqual(out.getvalue(), f"  + plugin tg-bridge re-enabled in {self.swap}\n")
+
+    def test_project_scope_entry_is_not_installed(self):
+        cli = FakeCli(plugins=[{"id": PLUGIN_ID, "scope": "project", "enabled": True}])
         with self.patched(cli):
             self.install.register_plugin(self.claude)
-        self.assertIn("plugin install", cli.verbs())
+        self.assertEqual(cli.verbs(), ["plugin list", "plugin marketplace list", "plugin marketplace add",
+                                       "plugin install"])
+        for _, kw in cli.calls:
+            self.assertEqual(Path(kw["cwd"]), self.home)  # never the current project's settings
+
+    def test_absent_scope_counts_as_user(self):
+        cli = FakeCli(plugins=[{"id": PLUGIN_ID, "enabled": True}])
+        with self.patched(cli):
+            self.install.register_plugin(self.claude)
+        self.assertEqual(cli.verbs(), ["plugin list"])
+
+    def test_json_list_tolerates_notice_lines(self):
+        jl = self.install._json_list
+        self.assertEqual(jl('[{"id": "a"}]'), [{"id": "a"}])
+        self.assertEqual(jl('[warn] cache is stale\n[\n  {"id": "a"}\n]\n'), [{"id": "a"}])
+        self.assertEqual(jl('\x1b[33m[warn] x\x1b[0m\n\x1b[32m[{"id": "b"}]\x1b[0m'), [{"id": "b"}])
+        self.assertEqual(jl(""), [])
+        with self.assertRaises(ValueError):
+            jl("[warn] no json here")
+
+    def test_invalid_settings_skips_cli(self):
+        self.claude.joinpath("settings.json").write_text("{not json", encoding="utf-8")
+        cli = FakeCli()
+        with self.patched(cli), self.mock.patch.object(self.install, "config_dirs", lambda: [self.claude]),                 self.mock.patch.object(self.install, "ensure_data_dir", lambda: None):
+            self.install.install_telegram(False)
+            self.install.uninstall_telegram(False, False)
+        self.assertEqual(cli.calls, [])
+
+    def test_uninstall_prunes_empty_plugin_keys(self):
+        settings = self.claude / "settings.json"
+        hook = {"type": "command", "command": "py", "args": [str(self.home / ".claude-tools/telegram/hook.py")]}
+        original = json.dumps({"theme": "dark", "hooks": {"Stop": [{"hooks": [hook]}]},
+                               "enabledPlugins": {PLUGIN_ID: True},
+                               "extraKnownMarketplaces": {"ct-local": {"source": {"source": "directory"}}}},
+                              indent=1).encode()
+        settings.write_bytes(original)
+
+        def run(argv, **kw):  # the real CLI empties its own entries but leaves the keys
+            data = json.loads(settings.read_text(encoding="utf-8"))
+            if "uninstall" in argv:
+                data["enabledPlugins"] = {}
+            if "remove" in argv:
+                data["extraKnownMarketplaces"] = {}
+            settings.write_text(json.dumps(data), encoding="utf-8")
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+        with self.patched(run), self.mock.patch.object(self.install, "config_dirs", lambda: [self.claude]),                 self.mock.patch.object(self.install, "_BACKED_UP", set()):
+            self.install.uninstall_telegram(False, False)
+        self.assertEqual(json.loads(settings.read_text(encoding="utf-8")), {"theme": "dark"})
+        self.assertEqual((self.claude / "settings.json.bak").read_bytes(), original)
+
+    def test_prune_keeps_non_empty_plugin_keys(self):
+        data = {"enabledPlugins": {"other@m": True}, "extraKnownMarketplaces": {}, "x": {}}
+        self.install.prune_plugin_keys(data)
+        self.assertEqual(data, {"enabledPlugins": {"other@m": True}, "x": {}})
+
+    def test_monitor_command_escapes_shell_metacharacters(self):
+        code = self.home / "we$ird`dir" / "telegram"
+        mon_dir = code / "marketplace" / "tg-bridge" / "monitors"
+        mon_dir.mkdir(parents=True)
+        (mon_dir / "monitors.json").write_bytes(
+            (REPO / "telegram" / "marketplace" / "tg-bridge" / "monitors" / "monitors.json").read_bytes())
+        marker = self.home / "ran.txt"
+        (code / "monitor.py").write_text(
+            f"import sys; open({str(marker)!r}, 'w').write(__file__)", encoding="utf-8")
+        with self.mock.patch.object(self.install, "real_python", lambda: "C:/Py 3/python.exe"):
+            self.install.fill_monitor_template(code)
+        [mon] = json.loads((mon_dir / "monitors.json").read_text(encoding="utf-8"))
+        esc = code.as_posix().replace("$", "\\$").replace("`", "\\`")
+        self.assertEqual(mon["command"], f'"C:/Py 3/python.exe" "{esc}/monitor.py"')
+        bash = __import__("shutil").which("bash")
+        if not bash or "system32" in bash.lower():
+            return  # no Git Bash (WSL's bash can't run a Windows python path)
+        with self.mock.patch.object(self.install, "real_python", lambda: Path(sys.executable).as_posix()):
+            (mon_dir / "monitors.json").write_bytes(
+                (REPO / "telegram" / "marketplace" / "tg-bridge" / "monitors" / "monitors.json").read_bytes())
+            self.install.fill_monitor_template(code)
+        [mon] = json.loads((mon_dir / "monitors.json").read_text(encoding="utf-8"))
+        r = subprocess.run([bash, "-c", mon["command"]], capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(Path(marker.read_text()), code / "monitor.py")
 
     def test_register_plugin_env_per_config_dir(self):
         cli = FakeCli()
@@ -301,7 +390,7 @@ class PluginTest(unittest.TestCase):
 
         def edit(d, change):
             order.append("settings")
-            real_edit(d, change)
+            return real_edit(d, change)
 
         def run(argv, **kw):
             order.append("cli")
@@ -310,7 +399,7 @@ class PluginTest(unittest.TestCase):
         with self.patched(run), self.mock.patch.object(self.install, "edit_settings", edit), \
                 self.mock.patch.object(self.install, "config_dirs", lambda: [self.claude]):
             self.install.uninstall_telegram(False, False)
-        self.assertEqual(order, ["settings", "cli", "cli"])
+        self.assertEqual(order, ["settings", "cli", "cli", "settings"])  # hooks, uninstall, remove, prune
         self.assertEqual(cli.verbs(), ["plugin uninstall", "plugin marketplace remove"])
         argvs = [a for a, _ in cli.calls]
         self.assertIn(PLUGIN_ID, argvs[0])
@@ -339,7 +428,7 @@ class PluginTest(unittest.TestCase):
         self.assertEqual(mon["name"], "telegram")
         monitor = (self.home / ".claude-tools" / "telegram" / "monitor.py").as_posix()
         self.assertIn(f'"{monitor}"', mon["command"])
-        self.assertTrue(mon["command"].startswith(self.install.real_python()))
+        self.assertTrue(mon["command"].startswith('"' + self.install.real_python() + '" '))
         self.assertNotIn("\\", mon["command"])
         self.assertTrue((mp / ".claude-plugin" / "marketplace.json").exists())
         self.assertTrue((mp / "tg-bridge" / ".claude-plugin" / "plugin.json").exists())

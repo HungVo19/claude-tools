@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -70,24 +71,26 @@ def config_dirs() -> list[Path]:
 _BACKED_UP: set[str] = set()  # settings.json paths already copied to .bak in this run
 
 
-def edit_settings(config_dir: Path, change) -> None:
+def edit_settings(config_dir: Path, change) -> bool:
+    """Apply change to config_dir/settings.json. False when the file was skipped (invalid JSON)."""
     path = config_dir / "settings.json"
     try:
         data = json.loads(path.read_text(encoding="utf-8-sig")) if path.exists() else {}
     except ValueError as e:
         print(f"  ! skipped {path}: not valid JSON ({e})")
-        return
+        return False
     before = json.dumps(data, sort_keys=True)
     change(data)
     if json.dumps(data, sort_keys=True) == before:
         print(f"  = {path} (no change)")
-        return
+        return True
     key = os.path.normcase(str(path))
     if path.exists() and key not in _BACKED_UP:
         shutil.copy2(path, path.with_name("settings.json.bak"))
     _BACKED_UP.add(key)
     path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     print(f"  + {path}")
+    return True
 
 
 def is_ours(hook, markers) -> bool:
@@ -357,15 +360,20 @@ CLI_TIMEOUT = 60
 _CLI_WARNED = False  # "claude not on PATH" is printed once per run
 
 
+def _bash_dq(text: str) -> str:
+    """Escape text for use inside double quotes in bash (the monitor command runs under Git Bash)."""
+    for ch in ("\\", '"', "$", "`"):
+        text = text.replace(ch, "\\" + ch)
+    return text
+
+
 def fill_monitor_template(code: Path) -> None:
     """Point the installed plugin's monitor at the installed monitor.py (the repo copy keeps the {{...}} template)."""
     path = code / "marketplace" / PLUGIN / "monitors" / "monitors.json"
-    python = real_python()
-    if " " in python:
-        python = f'"{python}"'
+    python, monitor = _bash_dq(real_python()), _bash_dq((code / "monitor.py").as_posix())
     monitors = json.loads(path.read_text(encoding="utf-8"))
     for m in monitors:
-        m["command"] = m["command"].replace("{{PYTHON}}", python).replace("{{MONITOR}}", (code / "monitor.py").as_posix())
+        m["command"] = m["command"].replace("{{PYTHON}}", python).replace("{{MONITOR}}", monitor)
     path.write_text(json.dumps(monitors, indent=2) + "\n", encoding="utf-8")
 
 
@@ -394,8 +402,9 @@ def _claude() -> str | None:
 
 def _cli(exe: str, config_dir: Path, *args: str) -> subprocess.CompletedProcess:
     """Run one claude CLI command. Raises OSError/SubprocessError; never waits on a prompt."""
-    return subprocess.run([exe, *args], env=_cli_env(config_dir), stdin=subprocess.DEVNULL, capture_output=True,
-                          text=True, encoding="utf-8", errors="replace", timeout=CLI_TIMEOUT)
+    # cwd = home, so the current project's .claude/settings*.json can't leak in.
+    return subprocess.run([exe, *args], env=_cli_env(config_dir), cwd=str(HOME), stdin=subprocess.DEVNULL,
+                          capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=CLI_TIMEOUT)
 
 
 def _last_line(r: subprocess.CompletedProcess) -> str:
@@ -410,9 +419,27 @@ def _cli_ok(exe: str, config_dir: Path, *args: str) -> str:
     return r.stdout or ""
 
 
+_ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+
+
 def _json_list(out: str) -> list:
-    """The JSON array in a --json output, tolerating notice lines around it. Raises ValueError."""
-    data = json.loads(out[out.find("["):out.rfind("]") + 1]) if "[" in out else []
+    """The JSON array in a --json output, tolerating ANSI codes and notice lines before it. Raises ValueError."""
+    out = _ANSI.sub("", out or "").strip()
+    if not out:
+        return []
+    try:
+        data = json.loads(out)
+    except ValueError:
+        lines, data = out.splitlines(), None
+        for i, line in enumerate(lines):  # a notice like "[warn] ..." also starts with "["
+            if line.lstrip().startswith("["):
+                try:
+                    data = json.loads("\n".join(lines[i:]))
+                    break
+                except ValueError:
+                    continue
+        if data is None:
+            raise ValueError("no JSON array in --json output")
     if not isinstance(data, list):
         raise ValueError("unexpected --json output")
     return data
@@ -430,7 +457,13 @@ def register_plugin(config_dir: Path) -> None:
     source = DEST / "telegram" / "marketplace"
     try:
         plugins = _json_list(_cli_ok(exe, config_dir, "plugin", "list", "--json"))
-        if any(isinstance(p, dict) and p.get("id") == PLUGIN_ID and p.get("enabled") is True for p in plugins):
+        ours = [p for p in plugins if isinstance(p, dict) and p.get("id") == PLUGIN_ID
+                and p.get("scope", "user") == "user"]
+        if any(p.get("enabled") is True for p in ours):
+            return
+        if ours:  # installed but disabled: enable it, no add/install
+            _cli_ok(exe, config_dir, "plugin", "enable", "--scope", "user", PLUGIN_ID)
+            print(f"  + plugin {PLUGIN} re-enabled in {config_dir}")
             return
         for m in _json_list(_cli_ok(exe, config_dir, "plugin", "marketplace", "list", "--json")):
             if isinstance(m, dict) and m.get("name") == MARKETPLACE and not _same_path(str(m.get("path", "")), source):
@@ -441,6 +474,13 @@ def register_plugin(config_dir: Path) -> None:
         print(f"  ! plugin {PLUGIN} not registered in {config_dir}: {e}")
         return
     print(f"  + plugin {PLUGIN} in {config_dir}")
+
+
+def prune_plugin_keys(data: dict) -> None:
+    """Drop the plugin keys the CLI leaves behind as exactly {} after uninstall."""
+    for key in ("enabledPlugins", "extraKnownMarketplaces"):
+        if key in data and data[key] == {}:
+            del data[key]
 
 
 def unregister_plugin(config_dir: Path) -> None:
@@ -484,14 +524,15 @@ def install_telegram(add_path: bool) -> None:
             add_group(data, event, {"hooks": [entry]}, at.get(event))
 
     for d in config_dirs():
-        edit_settings(d, change)
-        register_plugin(d)  # after the settings edit, so our .bak holds the user's original
+        if edit_settings(d, change):  # skipped (invalid JSON): leave the CLI out of it too
+            register_plugin(d)  # after the settings edit, so our .bak holds the user's original
 
 
 def uninstall_telegram(purge: bool, touch_path: bool = True) -> None:
     for d in config_dirs():
-        edit_settings(d, lambda data: remove_hooks(data, TELEGRAM_MARKERS))
-        unregister_plugin(d)
+        if edit_settings(d, lambda data: remove_hooks(data, TELEGRAM_MARKERS)):
+            unregister_plugin(d)
+            edit_settings(d, prune_plugin_keys)  # the CLI leaves both keys behind as {}
     remove_shim("tg", touch_path)
     shutil.rmtree(DEST / "telegram", ignore_errors=True)
     if purge:

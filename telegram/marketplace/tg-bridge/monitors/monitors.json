@@ -1,1 +1,1 @@
-[{"name": "telegram", "command": "{{PYTHON}} \"{{MONITOR}}\"", "description": "Telegram replies for this session"}]
+[{"name": "telegram", "command": "\"{{PYTHON}}\" \"{{MONITOR}}\"", "description": "Telegram replies for this session"}]
