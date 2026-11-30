@@ -13,7 +13,7 @@ from . import fsutil, paths, proc
 HOUR = 3600
 DAY = 86400
 WEEK = 7 * DAY
-RECORDS = ("replies", "partial", "refs", "msgmap")  # small keyed records kept by the router
+RECORDS = ("replies", "partial", "refs", "msgmap", "resuming")  # small keyed records kept by the router
 
 
 def _uname(update_id, ext):
@@ -314,6 +314,46 @@ class ProjectState:
             accts.append(config_dir)
             fsutil.atomic_write_json(self.dir / "accounts.json", accts)
 
+    # /continue text, parked until the resumed session's SessionStart (pruned after 1 h)
+    def _resume_text_path(self, sid):
+        return None if _bad(sid) else self.dir / "pending" / ("resume-%s.txt" % sid)
+
+    def put_resume_text(self, sid, text):
+        p = self._resume_text_path(sid)
+        if p is None:
+            return False
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_name(p.name + ".tmp-%d" % os.getpid())
+        try:
+            tmp.write_bytes(text.encode("utf-8"))
+            os.replace(tmp, p)
+        finally:
+            _unlink(tmp)
+        return True
+
+    def drop_resume_text(self, sid):
+        p = self._resume_text_path(sid)
+        if p is not None:
+            _unlink(p)
+
+    def take_resume_text(self, sid, limit=64 * 1024):
+        """The parked text, at most once (claimed by rename), or None."""
+        p = self._resume_text_path(sid)
+        if p is None:
+            return None
+        got = p.with_name(p.name + ".taken-" + secrets.token_hex(4))
+        try:
+            os.rename(p, got)
+        except OSError:
+            return None
+        try:
+            with open(got, "rb") as f:
+                return f.read(limit).decode("utf-8", errors="replace")
+        except OSError:
+            return None
+        finally:
+            _unlink(got)
+
     # jobs and pairing
     def write_job(self, job):
         p = self.dir / "jobs" / (secrets.token_hex(6) + ".json")
@@ -365,7 +405,8 @@ class ProjectState:
                 _unlink(p)
         ages = [(sub, cutoff) for sub in ("seen", "orphan", "closed", "replies", "partial", "refs")]
         ages.append(("msgmap", now - WEEK))
-        ages += [("jobs", now - HOUR), ("pending", now - HOUR)]  # launch requests and their prompts
+        ages += [("jobs", now - HOUR), ("pending", now - HOUR),  # launch requests and their prompts
+                 ("resuming", now - HOUR)]
         for sub, limit in ages:
             try:
                 entries = list((self.dir / sub).iterdir())

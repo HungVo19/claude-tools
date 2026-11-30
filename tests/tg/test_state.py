@@ -184,6 +184,32 @@ class StateTests(unittest.TestCase):
             self.assertEqual([old_job.exists(), new_job.exists()], [False, True])
             self.assertEqual([old_p.exists(), new_p.exists()], [False, True])
 
+    def test_resume_text_and_marker_pruned_after_an_hour(self):
+        with temp_data_dir():
+            s = state.ProjectState("p")
+            s.put_resume_text("old", "x")
+            s.put_resume_text("new", "y")
+            s.put_record("resuming", "old", {"created": 1})
+            s.put_record("resuming", "new", {"created": 2})
+            hour_ago = time.time() - 3700
+            for f in (s.dir / "pending" / "resume-old.txt", s.dir / "resuming" / "old.json"):
+                os.utime(f, (hour_ago, hour_ago))
+            s.prune(time.time())
+            self.assertIsNone(s.take_resume_text("old"))
+            self.assertEqual(s.take_resume_text("new"), "y")
+            self.assertIsNone(s.get_record("resuming", "old"))
+            self.assertIsNotNone(s.get_record("resuming", "new"))
+
+    def test_resume_text_overwrites_and_rejects_bad_ids(self):
+        with temp_data_dir():
+            s = state.ProjectState("p")
+            self.assertTrue(s.put_resume_text("a", "one"))
+            self.assertTrue(s.put_resume_text("a", "two"))
+            self.assertEqual(s.take_resume_text("a"), "two")
+            self.assertFalse(s.put_resume_text("../x", "no"))
+            self.assertIsNone(s.take_resume_text("../x"))
+            s.drop_resume_text("a")
+
     def test_missing_dirs_never_raise(self):
         with temp_data_dir():
             s = state.ProjectState("nope")

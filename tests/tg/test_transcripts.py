@@ -11,6 +11,7 @@ from bridge import accounts, paths, transcripts
 
 ROOT = "D:/x/proj"
 SID = "11111111-2222-3333-4444-555555555555"
+PAD = [{"type": "attachment", "pad": "x" * 1000}] * 100  # pushes earlier lines out of the 64 KB tail
 
 
 def user(cwd, content="hello", sidechain=False, meta=False):
@@ -53,6 +54,8 @@ class Fixture(unittest.TestCase):
             return self.roots.get(cwd, cwd.replace("\\", "/"))
         self.enterContext(mock.patch.object(paths, "project_root", side_effect=fake_root))
         self.now = time.time()
+        transcripts.clear_cache()
+        self.addCleanup(transcripts.clear_cache)
 
 
 class ListTests(Fixture):
@@ -143,14 +146,14 @@ class ListTests(Fixture):
     def test_line_cap_reads_partially(self):
         filler = [{"type": "attachment", "n": i} for i in range(300)]
         write(self.a, "big", [user("D:\\x\\proj", "early prompt")] + filler
-              + [{"type": "ai-title", "aiTitle": "late title"}], self.now)
+              + [{"type": "ai-title", "aiTitle": "late title"}] + PAD, self.now)
         [c] = transcripts.list_conversations(ROOT)
-        self.assertEqual(c.title, "early prompt")  # the title beyond the line cap is never read
+        self.assertEqual(c.title, "early prompt")  # beyond the head's line cap, before the tail
 
     def test_byte_cap_reads_partially(self):
         huge = json.dumps({"type": "attachment", "blob": "x" * (3 * 1024 * 1024)})
         write(self.a, "huge", [user("D:\\x\\proj", "early prompt"), huge,
-                               {"type": "ai-title", "aiTitle": "late title"}], self.now)
+                               {"type": "ai-title", "aiTitle": "late title"}] + PAD, self.now)
         [c] = transcripts.list_conversations(ROOT)
         self.assertEqual(c.title, "early prompt")
 
@@ -161,7 +164,8 @@ class ListTests(Fixture):
         real = transcripts._parse_line
         calls = []
         with mock.patch.object(transcripts, "_parse_line",
-                               side_effect=lambda b: calls.append(1) or real(b)):
+                               side_effect=lambda b: calls.append(1) or real(b)), \
+                mock.patch.object(transcripts, "_tail", return_value={}):
             [c] = transcripts.list_conversations(ROOT)
         self.assertEqual(c.title, "AI")
         self.assertEqual(len(calls), 2)
@@ -177,6 +181,134 @@ class ListTests(Fixture):
     def test_no_cwd_skipped(self):
         write(self.a, "nocwd", [{"type": "ai-title", "aiTitle": "t"}], self.now)
         self.assertEqual(transcripts.list_conversations(ROOT), [])
+
+    def test_not_partial_normally(self):
+        write(self.a, "s1", [user("D:\\x\\proj")], self.now)
+        got = transcripts.list_conversations(ROOT)
+        self.assertIsInstance(got, list)
+        self.assertFalse(got.partial)
+
+    def test_duplicate_session_id_keeps_newest(self):
+        write(self.a, "dup", [user("D:\\x\\proj"), {"type": "ai-title", "aiTitle": "old copy"}],
+              self.now - 100)
+        write(self.b, "dup", [user("D:\\x\\proj"), {"type": "ai-title", "aiTitle": "new copy"}],
+              self.now - 10)
+        write(self.a, "solo", [user("D:\\x\\proj")], self.now - 50)
+        got = transcripts.list_conversations(ROOT, limit=20)
+        self.assertEqual([(c.session_id, c.config_dir, c.title) for c in got],
+                         [("dup", str(self.b), "new copy"), ("solo", str(self.a), "hello")])
+
+
+class TailTitleTests(Fixture):
+    def test_last_titles_in_tail_win(self):
+        cwd = "D:\\x\\proj"
+        write(self.a, "t1", [user(cwd), {"type": "ai-title", "aiTitle": "first ai"},
+                             {"type": "ai-title", "aiTitle": "second ai"},
+                             {"type": "custom-title", "customTitle": "renamed"},
+                             {"type": "custom-title", "customTitle": "renamed again"}], self.now)
+        write(self.a, "t2", [user(cwd), {"type": "ai-title", "aiTitle": "first ai"},
+                             {"type": "ai-title", "aiTitle": "latest ai"}], self.now - 1)
+        write(self.a, "t3", [{"type": "last-prompt", "lastPrompt": "p1"},
+                             user(cwd, [{"type": "tool_result"}]),
+                             {"type": "last-prompt", "lastPrompt": "p2"}], self.now - 2)
+        got = {c.session_id: c.title for c in transcripts.list_conversations(ROOT, limit=20)}
+        self.assertEqual(got, {"t1": "renamed again", "t2": "latest ai", "t3": "p2"})
+
+    def test_tail_read_is_bounded(self):
+        cwd = "D:\\x\\proj"
+        middle = [user(cwd, "early prompt")] + [{"type": "attachment", "n": i} for i in range(300)] \
+            + [{"type": "ai-title", "aiTitle": "middle title"}] \
+            + [{"type": "attachment", "pad": "x" * 1000}] * 100
+        write(self.a, "mid", middle, self.now)
+        write(self.a, "end", middle + [{"type": "ai-title", "aiTitle": "end title"}], self.now - 1)
+        got = {c.session_id: c.title for c in transcripts.list_conversations(ROOT, limit=20)}
+        self.assertEqual(got, {"mid": "early prompt", "end": "end title"})
+
+    def test_head_title_is_the_fallback(self):
+        cwd = "D:\\x\\proj"
+        lines = [user(cwd), {"type": "custom-title", "customTitle": "head name"}] \
+            + [{"type": "attachment", "pad": "x" * 1000}] * 100 \
+            + [{"type": "ai-title", "aiTitle": "tail ai"}]
+        write(self.a, "s", lines, self.now)
+        [c] = transcripts.list_conversations(ROOT)
+        self.assertEqual(c.title, "head name")  # a custom title beats a later AI title
+
+
+class BoundedScanTests(Fixture):
+    def count(self, name):
+        real, calls = getattr(transcripts, name), []
+        self.enterContext(mock.patch.object(
+            transcripts, name, side_effect=lambda *a: calls.append(a[0]) or real(*a)))
+        return calls
+
+    def test_non_matching_folders_cost_one_head_read_each(self):
+        for f in range(5):
+            cwd = "D:\\other%d" % f
+            for i in range(4):
+                write(self.a, "o%d-%d" % (f, i), [user(cwd)] + [{"type": "attachment"}] * 50,
+                      self.now - f * 10 - i, folder="D--other%d" % f)
+        for i in range(3):
+            write(self.b, "m%d" % i, [user("D:\\x\\proj")], self.now - 100 - i)
+        heads, tails = self.count("_head"), self.count("_tail")
+        got = transcripts.list_conversations(ROOT, limit=20)
+        self.assertEqual([c.session_id for c in got], ["m0", "m1", "m2"])
+        self.assertEqual(len(heads), 5 + 3)
+        self.assertEqual(len(tails), 3)  # only this project's files are read at the end
+        self.assertEqual(len(self.root_calls), 6)
+
+    def test_non_matching_file_stops_at_its_cwd(self):
+        write(self.a, "o", [user("D:\\other")] + [{"type": "attachment"}] * 50, self.now,
+              folder="D--other")
+        parsed = self.count("_parse_line")
+        self.assertEqual(transcripts.list_conversations(ROOT), [])
+        self.assertEqual(len(parsed), 1)
+
+    def test_time_budget(self):
+        for i in range(10):
+            write(self.a, "s%d" % i, [user("D:\\x\\proj")], self.now - i)
+        clock = [100.0]
+        real = transcripts._head
+
+        def slow_head(*a):
+            clock[0] += 1.0
+            return real(*a)
+        with mock.patch.object(transcripts, "_head", side_effect=slow_head):
+            got = transcripts.list_conversations(ROOT, limit=20, clock=lambda: clock[0])
+        self.assertTrue(got.partial)
+        self.assertEqual([c.session_id for c in got], ["s0", "s1", "s2", "s3"])
+        self.assertLessEqual(clock[0] - 100.0, transcripts.BUDGET + 1)
+
+    def test_budget_partial_kept_through_offset(self):
+        for i in range(10):
+            write(self.a, "s%d" % i, [user("D:\\x\\proj")], self.now - i)
+        ticks = iter(range(0, 1000, 2))
+        got = transcripts.list_conversations(ROOT, limit=5, offset=0, clock=lambda: next(ticks))
+        self.assertTrue(got.partial)
+        self.assertEqual(len(got), 1)
+
+    def test_cache_hit_on_second_call_and_expiry(self):
+        for i in range(3):
+            write(self.a, "s%d" % i, [user("D:\\x\\proj")], self.now - i)
+        write(self.a, "o", [user("D:\\other")], self.now, folder="D--other")
+        heads = self.count("_head")
+        clock = [500.0]
+        first = transcripts.list_conversations(ROOT, clock=lambda: clock[0])
+        self.assertEqual(len(heads), 4)
+        clock[0] += 60
+        second = transcripts.list_conversations(ROOT, clock=lambda: clock[0])
+        self.assertEqual(second, first)
+        self.assertEqual(len(heads), 4)  # nothing read again
+        self.assertEqual(len(self.root_calls), 2)
+        p = write(self.a, "s1", [user("D:\\x\\proj"), {"type": "ai-title", "aiTitle": "now titled"}],
+                  self.now - 1)
+        third = transcripts.list_conversations(ROOT, clock=lambda: clock[0])
+        self.assertEqual(len(heads), 5)  # only the changed file
+        self.assertEqual(third[1].title, "now titled")
+        clock[0] += transcripts.TTL + 1
+        transcripts.list_conversations(ROOT, clock=lambda: clock[0])
+        self.assertEqual(len(heads), 9)
+        self.assertEqual(len(self.root_calls), 4)
+        self.assertTrue(p.exists())
 
 
 class AgeTests(unittest.TestCase):

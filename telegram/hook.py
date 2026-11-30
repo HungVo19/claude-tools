@@ -210,6 +210,16 @@ def _pending_prompt(st, sid, env):
         st.deliver(sid, PENDING_ID_BASE + int(time.time()), text)
 
 
+def _resume_text(st, sid):
+    """Text sent with /continue, parked by the bot until this resumed session started."""
+    text = st.take_resume_text(sid, PENDING_MAX)
+    if text and text.strip():
+        base = PENDING_ID_BASE + int(time.time())
+        for i in range(100):  # a unique name: never overwrite or merge with other text
+            if st.deliver(sid, base + i, text):
+                return
+
+
 def _session_start(st, p, sid, env, proc_info, cur_id):
     source = p.get("source")
     s = _write_session(st, p, sid, env, proc_info, source, cur_id)
@@ -219,6 +229,11 @@ def _session_start(st, p, sid, env, proc_info, cur_id):
     if source == "startup":
         try:
             _pending_prompt(st, sid, env)
+        except Exception:
+            pass
+    elif source == "resume":
+        try:
+            _resume_text(st, sid)
         except Exception:
             pass
     return json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart",

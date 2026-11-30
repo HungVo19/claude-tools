@@ -291,23 +291,54 @@ class ConversationTests(unittest.TestCase):
         self.route(cb(2, self.last_markup()[0][0]["callback_data"]))
         self.assertIsNone(jobs(self.st)[0]["config_dir"])
 
-    def test_continue_with_text_delivers_to_inbox(self):
+    def pending_text(self, sid):
+        p = self.st.dir / "pending" / ("resume-%s.txt" % sid)
+        return p.read_text(encoding="utf-8") if p.exists() else None
+
+    def test_continue_with_text_parks_it_for_session_start(self):
         self.convs = [conv(0, self.cwd)]
         self.route(msg(1, "/continue  and then add tests\nplease"))
         ref = self.last_markup()[0][0]["callback_data"][:12]
         self.assertEqual(self.st.get_record("refs", ref)["text"], "and then add tests\nplease")
-        self.assertEqual(inbox(self.st, "sid-0"), [])  # nothing until Continue is tapped
+        self.assertIsNone(self.pending_text("sid-0"))  # nothing until Continue is tapped
         self.route(cb(2, ref + ":c"))
-        self.assertEqual(inbox(self.st, "sid-0"), ["and then add tests\nplease"])
-        [f] = (self.st.dir / "inbox" / "sid-0").glob("*.txt")
-        self.assertGreaterEqual(int(f.stem), 9_000_000_000_000)
+        self.assertEqual(self.pending_text("sid-0"), "and then add tests\nplease")
+        self.assertEqual(inbox(self.st, "sid-0"), [])  # never straight into the inbox
+        self.assertEqual(self.st.take_resume_text("sid-0"), "and then add tests\nplease")
+        self.assertIsNone(self.st.take_resume_text("sid-0"))
 
-    def test_synthetic_ids_unique(self):
+    def test_continue_without_text_drops_stale_text(self):
+        self.st.put_resume_text("sid-0", "old words")
         self.convs = [conv(0, self.cwd)]
-        for i in range(3):
-            self.route(msg(10 + i, "/continue text %d" % i))
-            self.route(cb(20 + i, self.last_markup()[0][0]["callback_data"]))
-        self.assertEqual(inbox(self.st, "sid-0"), ["text 0", "text 1", "text 2"])
+        self.route(msg(1, "/continue"))
+        self.route(cb(2, self.last_markup()[0][0]["callback_data"]))
+        self.assertIsNone(self.pending_text("sid-0"))
+
+    def test_continue_skips_open_newest(self):
+        add_session(self.st, "sid-0", topic=10)
+        self.convs = [conv(0, self.cwd), conv(1, self.cwd, title="Second")]
+        self.route(msg(1, "/continue"))
+        self.assertTrue(sent(self.api)[-1]["text"].startswith('Continue "Second"'))
+        self.assertEqual(self.listed.call_args[1].get("limit"), 10)
+
+    def test_double_resume_refused_while_opening(self):
+        self.convs = [conv(0, self.cwd), conv(1, self.cwd)]
+        self.route(msg(1, "/resume"))
+        rows = self.last_markup()
+        self.route(msg(2, "/resume"))
+        rows2 = self.last_markup()
+        self.route(cb(3, rows[0][0]["callback_data"]))
+        self.assertEqual(len(jobs(self.st)), 1)
+        self.route(cb(4, rows2[0][0]["callback_data"]))  # the same conversation from another list
+        self.assertTrue(answers(self.api)[-1].startswith("Already opening"))
+        self.route(msg(5, "/continue"))
+        self.assertTrue(sent(self.api)[-1]["text"].startswith("Already opening"))
+        self.assertEqual(len(jobs(self.st)), 1)
+        rec = self.st.get_record("resuming", "sid-0")
+        rec["created"] = time.time() - 61  # a minute later the marker no longer blocks
+        self.st.put_record("resuming", "sid-0", rec)
+        self.route(cb(6, rows2[0][0]["callback_data"]))
+        self.assertEqual(len(jobs(self.st)), 2)
 
     def test_continue_cancel(self):
         self.convs = [conv(0, self.cwd)]
@@ -476,8 +507,22 @@ class ConversationTests(unittest.TestCase):
         self.route(msg(1, "/continue hi"))
         self.route(cb(2, self.last_markup()[0][0]["callback_data"]))
         self.assertEqual(jobs(self.st), [])
-        self.assertEqual(inbox(self.st, "sid-0"), [])
+        self.assertIsNone(self.pending_text("sid-0"))
+        self.assertIsNone(self.st.get_record("resuming", "sid-0"))
         self.assertIn("Couldn't", answers(self.api)[-1])
+
+    def test_partial_list_is_marked(self):
+        found = transcripts.Found([conv(0, self.cwd)])
+        found.partial = True
+        self.listed.side_effect = None
+        self.listed.return_value = found
+        self.route(msg(1, "/resume"))
+        self.assertTrue(sent(self.api)[-1]["text"].endswith("(partial list)"))
+        empty = transcripts.Found()
+        empty.partial = True
+        self.listed.return_value = empty
+        self.route(msg(2, "/continue"))
+        self.assertIn("cut short", sent(self.api)[-1]["text"])
 
     def test_untitled_conversation_uses_id(self):
         self.convs = [conv(0, self.cwd, title="")]

@@ -6,7 +6,8 @@ prompt travels in the job file only, never on a command line.
 
 /continue and /resume reopen an earlier conversation under the account that ran
 it (§6.7a), with a `mode: resume` job. Text given to /continue goes into the
-session's inbox: a resumed session keeps its id, so its monitor delivers it.
+session's pending/ folder; the resumed session's SessionStart hook moves it to
+its inbox (a resumed session keeps its id).
 """
 import os
 import re
@@ -28,7 +29,8 @@ CREATE_NEW_PROCESS_GROUP = 0x00000200
 CREATE_BREAKAWAY_FROM_JOB = 0x01000000
 PAGE = 5
 LABEL_MAX = 60  # router.button leaves a label this long untouched
-SYNTHETIC_ID_BASE = 9_000_000_000_000  # above any Telegram update id (as hook.PENDING_ID_BASE)
+CONTINUE_CANDIDATES = 10
+OPENING_AGE = 60  # a resume tab opened this recently is still starting
 
 COMMANDS = ("Commands:\n"
             "/new [prompt] — start a new session (asks which account when there are several)\n"
@@ -38,7 +40,6 @@ COMMANDS = ("Commands:\n"
             "/help — this list")
 _NEW_ACTION = re.compile(r"n(0|[1-9][0-9]{0,3})")
 _RESUME_ACTION = re.compile(r"r(0|[1-9][0-9]{0,3})")
-_last_synthetic = 0
 
 
 def real_python():
@@ -172,13 +173,31 @@ def _topic_link(project, topic):
     return None
 
 
-def _already_open(st, project, sid):
-    """The reply when `sid` is open in a terminal now, else None."""
-    for s in st.live_sessions():
-        if s.get("session_id") == sid:
-            text = "Already open — reply in its topic: %s" % router.session_label(s)
-            link = _topic_link(project, s.get("topic_id"))
-            return text + ("\n" + link if link else "")
+def _live_by_id(st):
+    return {s.get("session_id"): s for s in st.live_sessions()}
+
+
+def _open_text(project, s):
+    text = "Already open — reply in its topic: %s" % router.session_label(s)
+    link = _topic_link(project, s.get("topic_id"))
+    return text + ("\n" + link if link else "")
+
+
+def _opening(st, sid):
+    """True while a resume tab for `sid` opened less than a minute ago."""
+    rec = st.get_record("resuming", sid)
+    created = rec.get("created") if rec else None
+    return not isinstance(created, bool) and isinstance(created, (int, float)) \
+        and 0 <= time.time() - created <= OPENING_AGE
+
+
+def _busy(st, project, sid):
+    """Why `sid` can't be resumed now (open, or opening), else None."""
+    s = _live_by_id(st).get(sid)
+    if s is not None:
+        return _open_text(project, s)
+    if _opening(st, sid):
+        return "Already opening — its tab was opened less than a minute ago"
     return None
 
 
@@ -196,15 +215,27 @@ def _conv_label(c, now):
     return title + tail
 
 
+def _none_text(project, convs):
+    if getattr(convs, "partial", False):
+        return "No earlier conversations found yet for %s (the search was cut short) — " \
+               "send the command again." % project.name
+    return "No earlier conversations for %s." % project.name
+
+
 def continue_cmd(st, project, text, msg, api):
-    convs = transcripts.list_conversations(project.root, limit=1)
+    """Offers the newest conversation that isn't open in a terminal."""
+    convs = transcripts.list_conversations(project.root, limit=CONTINUE_CANDIDATES)
     if not convs:
-        router.reply(api, msg, "No earlier conversations for %s." % project.name)
+        router.reply(api, msg, _none_text(project, convs))
         return
-    c = convs[0]
-    busy = _already_open(st, project, c.session_id)
-    if busy:
-        router.reply(api, msg, busy)
+    live = _live_by_id(st)
+    closed = [c for c in convs if c.session_id not in live]
+    if not closed:
+        router.reply(api, msg, _open_text(project, live[convs[0].session_id]))
+        return
+    c = closed[0]
+    if _opening(st, c.session_id):
+        router.reply(api, msg, _busy(st, project, c.session_id))
         return
     ref = secrets.token_hex(6)
     st.put_record("refs", ref, {"type": "continue", "session_id": c.session_id,
@@ -217,10 +248,10 @@ def continue_cmd(st, project, text, msg, api):
 
 
 def _resume_page(st, project, offset):
-    """(text, markup) for one page of /resume, with a new ref; None when empty."""
+    """(text, markup) for one page of /resume with a new ref, or (text, None) when empty."""
     convs = transcripts.list_conversations(project.root, limit=PAGE + 1, offset=offset)
     if not convs:
-        return None
+        return _none_text(project, convs) if offset == 0 else "No more conversations.", None
     page, more = convs[:PAGE], len(convs) > PAGE
     ref = secrets.token_hex(6)
     st.put_record("refs", ref, {"type": "resume", "offset": offset, "created": time.time(),
@@ -230,15 +261,15 @@ def _resume_page(st, project, offset):
     rows = [router.button(_conv_label(c, now), ref, "r%d" % i) for i, c in enumerate(page)]
     if more:
         rows.append(router.button("More ▸", ref, "m"))
-    return "Reopen which conversation of %s?" % project.name, {"inline_keyboard": rows}
+    text = "Reopen which conversation of %s?" % project.name
+    if getattr(convs, "partial", False):
+        text += " (partial list)"
+    return text, {"inline_keyboard": rows}
 
 
 def resume_cmd(st, project, msg, api):
-    page = _resume_page(st, project, 0)
-    if page is None:
-        router.reply(api, msg, "No earlier conversations for %s." % project.name)
-        return
-    router.reply(api, msg, page[0], page[1])
+    text, markup = _resume_page(st, project, 0)
+    router.reply(api, msg, text, markup)
 
 
 def conversation_tap(st, project, key, ref, action):
@@ -264,15 +295,13 @@ def conversation_tap(st, project, key, ref, action):
         return done, done, None
     if action == "m":
         offset = ref.get("offset") if router._int(ref.get("offset")) is not None else 0
-        page = _resume_page(st, project, max(0, offset) + PAGE)
+        text, markup = _resume_page(st, project, max(0, offset) + PAGE)
         st.del_record("refs", key)
-        if page is None:
-            return "No more conversations", "No more conversations.", None
-        return None, page[0], page[1]
+        return (None if markup else text), text, markup
     sid, config_dir = item.get("session_id"), item.get("config_dir")
     if not transcripts.valid_session_id(sid) or not isinstance(config_dir, str):
         return None
-    busy = _already_open(st, project, sid)
+    busy = _busy(st, project, sid)
     if busy:
         return busy, busy, None
     if _key(config_dir) not in [_key(d) for d in accounts.account_dirs()]:
@@ -284,21 +313,18 @@ def conversation_tap(st, project, key, ref, action):
     return done, done, None
 
 
-def _synthetic_id():
-    """An inbox name above any Telegram update id, unique within this process."""
-    global _last_synthetic
-    _last_synthetic = max(SYNTHETIC_ID_BASE + int(time.time()), _last_synthetic + 1)
-    return _last_synthetic
-
-
 def resume(st, project, sid, config_dir, cwd, text=""):
-    """Writes a resume job and opens the tab; then parks `text` in the session's
-    inbox. Returns the text to show the user."""
+    """Parks `text` for the resumed session's SessionStart hook, writes a resume
+    job, opens the tab and marks the session as opening. Returns the text to show."""
     if not (isinstance(cwd, str) and cwd and os.path.isdir(cwd)):
         cwd = project.root  # the conversation's folder is gone
     job = {"mode": "resume", "project_dir": cwd, "project_id": st.dir.name,
            "config_dir": None if _is_home(config_dir) else str(config_dir),
            "prompt": "", "session_id": sid, "created": time.time()}
+    if text:
+        st.put_resume_text(sid, text[:PROMPT_MAX])
+    else:
+        st.drop_resume_text(sid)  # never deliver an older, unclaimed text instead
     path = st.write_job(job)
     try:
         open_tab(path, project)
@@ -307,11 +333,9 @@ def resume(st, project, sid, config_dir, cwd, text=""):
             path.unlink()
         except OSError:
             pass
+        st.drop_resume_text(sid)
         return "⚠ Couldn't open a terminal tab to resume the conversation."
-    if text:
-        for _ in range(100):
-            if st.deliver(sid, _synthetic_id(), text[:PROMPT_MAX]):
-                break
+    st.put_record("resuming", sid, {"created": time.time()})
     return "▶ Resuming %s (%s)…" % (sid[:8], accounts.account_label(Path(config_dir)))
 
 

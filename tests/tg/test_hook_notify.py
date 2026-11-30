@@ -78,6 +78,26 @@ class HookTests(unittest.TestCase):
                 self.assertEqual(self.inbox(st, p["session_id"]), [])
             self.assertTrue(f.exists())
 
+    def test_resume_text_delivered_on_resume_only(self):
+        with temp_data_dir():
+            st = setup_project()
+            p = make_payload("SessionStart", source="resume")
+            sid = p["session_id"]
+            st.put_resume_text(sid, 'go on "&calc"')
+            st.deliver(sid, 9_000_000_000_000 + int(time.time()), "taken name")
+            for source in ("startup", "clear", "compact"):
+                run(dict(p, source=source))
+                self.assertEqual(self.inbox(st, sid), ["taken name"], source)
+            run(p)
+            self.assertEqual(sorted(self.inbox(st, sid)), sorted(["taken name", 'go on "&calc"']))
+            self.assertFalse((st.dir / "pending" / ("resume-%s.txt" % sid)).exists())
+            self.assertEqual(list((st.dir / "pending").iterdir()), [])
+            run(p)  # resumed again later: nothing more to deliver
+            self.assertEqual(len(self.inbox(st, sid)), 2)
+            other = make_payload("SessionStart", source="resume")
+            run(other)
+            self.assertEqual(self.inbox(st, other["session_id"]), [])
+
     def test_pending_prompt_outside_data_dir_ignored(self):
         import tempfile
         with temp_data_dir():
