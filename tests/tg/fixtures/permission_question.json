@@ -1,0 +1,1 @@
+{"_note":"hand-made from hooks docs; replace with a Task 0 capture","hook_event_name":"PermissionRequest","tool_name":"AskUserQuestion","tool_input":{"questions":[{"question":"Which database?","header":"DB","multiSelect":false,"options":[{"label":"Postgres","description":"..."},{"label":"SQLite","description":"..."}]}]}}
