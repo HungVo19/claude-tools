@@ -1,0 +1,172 @@
+import os
+import time
+import unittest
+from unittest import mock
+
+from bridge import state
+from tests.tg.fakes import temp_data_dir
+
+
+def sess(sid, pid=1, start=10, topic=None, **kw):
+    d = {"session_id": sid, "claude_pid": pid, "claude_start": start, "topic_id": topic}
+    d.update(kw)
+    return d
+
+
+class StateTests(unittest.TestCase):
+    def test_deliver_is_idempotent(self):
+        with temp_data_dir():
+            s = state.ProjectState("p")
+            self.assertTrue(s.deliver("a", 5, "hi"))
+            self.assertFalse(s.deliver("a", 5, "hi"))
+            self.assertEqual(s.take_inbox("a"), ["hi"])
+            self.assertEqual(s.take_inbox("a"), [])
+
+    def test_take_inbox_ordered_and_once_across_readers(self):
+        with temp_data_dir():
+            a, b = state.ProjectState("p"), state.ProjectState("p")
+            a.deliver("s", 2, "two")
+            a.deliver("s", 1, "one")
+            a.deliver("s", 10, "ten")
+            got = a.take_inbox("s") + b.take_inbox("s")
+            self.assertEqual(got, ["one", "two", "ten"])
+
+    def test_claim_first_wins(self):
+        with temp_data_dir():
+            s = state.ProjectState("p")
+            self.assertIsNone(s.read_claim("c"))
+            self.assertTrue(s.write_claim("c", {"a": "allow"}))
+            self.assertFalse(s.write_claim("c", {"a": "deny"}))
+            self.assertEqual(s.read_claim("c"), {"a": "allow"})
+
+    def test_cards_open_close(self):
+        with temp_data_dir():
+            s = state.ProjectState("p")
+            c1 = s.add_card({"session_id": "a", "agent_id": None})
+            c2 = s.add_card({"session_id": "a", "agent_id": "sub"})
+            s.add_card({"session_id": "b"})
+            self.assertEqual(len(c1), 12)
+            self.assertEqual(s.get_card(c1)["status"], "open")
+            self.assertEqual(len(s.open_cards("a")), 2)
+            self.assertEqual([c["card_id"] for c in s.open_cards("a", main_only=True)], [c1])
+            self.assertTrue(s.close_card(c2, "allow"))
+            self.assertFalse(s.close_card(c2, "deny"))
+            self.assertEqual(s.get_card(c2)["outcome"], "allow")
+            self.assertEqual(len(s.open_cards("a")), 1)
+
+    def test_migrate_session_moves_cards_and_held(self):
+        with temp_data_dir():
+            s = state.ProjectState("p")
+            s.put_session(sess("old", topic=7, secret="x"))
+            s.put_session(sess("new", secret="y"))
+            s.hold("old", 3, "held text")
+            cid = s.add_card({"session_id": "old"})
+            other = s.add_card({"session_id": "zzz"})
+            s.migrate_session("old", "new")
+            self.assertIsNone(s.get_session("old"))
+            n = s.get_session("new")
+            self.assertEqual(n["topic_id"], 7)
+            self.assertEqual(n["secret"], "y")
+            self.assertEqual(s.get_card(cid)["session_id"], "new")
+            self.assertEqual(s.get_card(other)["session_id"], "zzz")
+            self.assertEqual(s.release_held("old"), 0)
+            self.assertEqual(s.release_held("new"), 1)
+            self.assertEqual(s.take_inbox("new"), ["held text"])
+
+    def test_migrate_creates_new_with_old_fields(self):
+        with temp_data_dir():
+            s = state.ProjectState("p")
+            s.put_session(sess("old", topic=7, secret="x"))
+            s.migrate_session("old", "new")
+            n = s.get_session("new")
+            self.assertEqual((n["topic_id"], n["secret"]), (7, "x"))
+            s.migrate_session("gone", "new")  # missing old: no raise
+
+    def test_session_by_proc_matches_pid_and_start(self):
+        with temp_data_dir():
+            s = state.ProjectState("p")
+            s.put_session(sess("a", pid=42, start=99))
+            self.assertEqual(s.session_by_proc(42, 99)["session_id"], "a")
+            self.assertIsNone(s.session_by_proc(42, 98))
+            self.assertIsNone(s.session_by_proc(41, 99))
+
+    def test_live_sessions(self):
+        with temp_data_dir():
+            s = state.ProjectState("p")
+            s.put_session(sess("a", pid=1, start=1))
+            s.put_session(sess("b", pid=2, start=2))
+            with mock.patch("bridge.state.proc.is_alive", lambda p, st: p == 1):
+                self.assertEqual([x["session_id"] for x in s.live_sessions()], ["a"])
+            s.remove_session("a")
+            self.assertIsNone(s.get_session("a"))
+
+    def test_held_release_and_collision(self):
+        with temp_data_dir():
+            s = state.ProjectState("p")
+            self.assertTrue(s.hold("a", 1, "x"))
+            self.assertFalse(s.hold("a", 1, "x"))
+            s.deliver("a", 1, "x")
+            s.hold("a", 2, "y")
+            self.assertEqual(s.release_held("a"), 1)  # collision dropped, not counted
+            self.assertEqual(s.take_inbox("a"), ["x", "y"])
+
+    def test_orphans(self):
+        with temp_data_dir():
+            s = state.ProjectState("p")
+            self.assertTrue(s.add_orphan(4, {"text": "t"}))
+            self.assertFalse(s.add_orphan(4, {"text": "t"}))
+            self.assertEqual(s.orphans(), [{"text": "t", "update_id": 4}])
+
+    def test_offset_seen_accounts_pairing_jobs(self):
+        with temp_data_dir():
+            s = state.ProjectState("p")
+            self.assertEqual(s.get_offset(), 0)
+            s.set_offset(9)
+            self.assertEqual(s.get_offset(), 9)
+            self.assertTrue(s.mark_seen(1))
+            self.assertFalse(s.mark_seen(1))
+            self.assertEqual(s.accounts(), [])
+            s.add_account("b"); s.add_account("a"); s.add_account("b")
+            self.assertEqual(s.accounts(), ["b", "a"])
+            self.assertIsNone(s.pairing())
+            s.set_pairing({"code": "1"})
+            self.assertEqual(s.pairing(), {"code": "1"})
+            s.set_pairing(None)
+            self.assertIsNone(s.pairing())
+            s.set_pairing(None)
+            p = s.write_job({"k": 1})
+            self.assertTrue(p.exists())
+
+    def test_prune_drops_old_seen(self):
+        with temp_data_dir():
+            s = state.ProjectState("p")
+            s.mark_seen(1)
+            s.mark_seen(2)
+            s.add_orphan(3, {})
+            old = time.time() - 2 * 86400
+            os.utime(s.dir / "seen" / "1", (old, old))
+            os.utime(s.dir / "orphan" / ("%012d.json" % 3), (old, old))
+            cid = s.add_card({"session_id": "a"})
+            s.close_card(cid, "allow")
+            for p in (s.dir / "closed" / cid, s.dir / "cards" / (cid + ".json")):
+                os.utime(p, (old, old))
+            s.prune(time.time())
+            self.assertFalse((s.dir / "seen" / "1").exists())
+            self.assertTrue((s.dir / "seen" / "2").exists())
+            self.assertEqual(s.orphans(), [])
+            self.assertIsNone(s.get_card(cid))
+            self.assertFalse((s.dir / "closed" / cid).exists())
+
+    def test_missing_dirs_never_raise(self):
+        with temp_data_dir():
+            s = state.ProjectState("nope")
+            self.assertEqual(s.live_sessions(), [])
+            self.assertEqual(s.open_cards("a"), [])
+            self.assertEqual(s.take_inbox("a"), [])
+            self.assertEqual(s.release_held("a"), 0)
+            self.assertEqual(s.orphans(), [])
+            s.prune(time.time())
+
+
+if __name__ == "__main__":
+    unittest.main()

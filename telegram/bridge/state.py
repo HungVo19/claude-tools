@@ -1,0 +1,236 @@
+"""File-backed per-project state shared by hooks and the monitor leader.
+
+Safe under concurrency: atomic writes, exclusive create, claim-by-rename.
+Directories are created lazily; reads of missing paths return empty results.
+"""
+import json
+import os
+import secrets
+import time
+
+from . import fsutil, paths, proc
+
+DAY = 86400
+
+
+def _uname(update_id, ext):
+    return "%012d%s" % (int(update_id), ext)
+
+
+def _unlink(p):
+    try:
+        p.unlink()
+    except OSError:
+        pass
+
+
+def _mtime(p):
+    try:
+        return p.stat().st_mtime
+    except OSError:
+        return float("inf")
+
+
+class ProjectState:
+    def __init__(self, project_id):
+        self.dir = paths.state_dir(project_id)
+
+    def _glob(self, sub, pattern):
+        try:
+            return sorted((self.dir / sub).glob(pattern))
+        except OSError:
+            return []
+
+    def _dicts(self, sub):
+        out = []
+        for p in self._glob(sub, "*.json"):
+            d = fsutil.read_json(p)
+            if isinstance(d, dict):
+                out.append(d)
+        return out
+
+    # sessions
+    def put_session(self, info):
+        fsutil.atomic_write_json(self.dir / "sessions" / (info["session_id"] + ".json"), info)
+
+    def get_session(self, sid):
+        return fsutil.read_json(self.dir / "sessions" / (sid + ".json"))
+
+    def remove_session(self, sid):
+        _unlink(self.dir / "sessions" / (sid + ".json"))
+
+    def live_sessions(self):
+        return [s for s in self._dicts("sessions")
+                if proc.is_alive(s.get("claude_pid"), s.get("claude_start"))]
+
+    def session_by_proc(self, pid, start):
+        for s in self._dicts("sessions"):
+            if s.get("claude_pid") == pid and s.get("claude_start") == start:
+                return s
+        return None
+
+    def migrate_session(self, old, new):
+        o = self.get_session(old)
+        if o is None or old == new:
+            return
+        n = self.get_session(new) or {}
+        merged = dict(o)
+        merged.update(n)
+        merged["session_id"] = new
+        merged["topic_id"] = n["topic_id"] if n.get("topic_id") is not None else o.get("topic_id")
+        self.put_session(merged)
+        self._move_files(self._glob("held/" + old, "*.txt"), self.dir / "held" / new)
+        for c in self._cards():
+            if c.get("session_id") == old:
+                c["session_id"] = new
+                fsutil.atomic_write_json(self.dir / "cards" / (c["card_id"] + ".json"), c)
+        self.remove_session(old)
+
+    # cards
+    def _cards(self):
+        return [c for c in self._dicts("cards") if "card_id" in c]
+
+    def add_card(self, card):
+        cid = secrets.token_hex(6)
+        card = dict(card, card_id=cid, status="open", created=time.time())
+        fsutil.atomic_write_json(self.dir / "cards" / (cid + ".json"), card)
+        return cid
+
+    def get_card(self, card_id):
+        return fsutil.read_json(self.dir / "cards" / (card_id + ".json"))
+
+    def open_cards(self, session_id, main_only=False):
+        return [c for c in self._cards()
+                if c.get("status") == "open" and c.get("session_id") == session_id
+                and not (main_only and c.get("agent_id"))]
+
+    def close_card(self, card_id, outcome):
+        if not fsutil.create_exclusive(self.dir / "closed" / card_id, b""):
+            return False
+        c = self.get_card(card_id)
+        if c is not None:
+            c.update(status="closed", outcome=outcome)
+            fsutil.atomic_write_json(self.dir / "cards" / (card_id + ".json"), c)
+        return True
+
+    # answers
+    def write_claim(self, card_id, answer):
+        return fsutil.create_exclusive(self.dir / "claimed" / (card_id + ".json"),
+                                       json.dumps(answer).encode("utf-8"))
+
+    def read_claim(self, card_id):
+        return fsutil.read_json(self.dir / "claimed" / (card_id + ".json"))
+
+    # text
+    def deliver(self, sid, update_id, text):
+        return fsutil.create_exclusive(self.dir / "inbox" / sid / _uname(update_id, ".txt"),
+                                       text.encode("utf-8"))
+
+    def hold(self, sid, update_id, text):
+        return fsutil.create_exclusive(self.dir / "held" / sid / _uname(update_id, ".txt"),
+                                       text.encode("utf-8"))
+
+    @staticmethod
+    def _move_files(files, dest_dir):
+        n = 0
+        if files:
+            dest_dir.mkdir(parents=True, exist_ok=True)
+        for f in files:
+            target = dest_dir / f.name
+            if target.exists():
+                _unlink(f)
+                continue
+            try:
+                os.rename(f, target)
+                n += 1
+            except OSError:
+                pass
+        return n
+
+    def release_held(self, sid):
+        return self._move_files(self._glob("held/" + sid, "*.txt"), self.dir / "inbox" / sid)
+
+    def take_inbox(self, sid):
+        out = []
+        for f in self._glob("inbox/" + sid, "*.txt"):
+            got = fsutil.claim(f, self.dir / "taken" / sid)
+            if got is None:
+                continue
+            try:
+                out.append(got.read_text(encoding="utf-8"))
+            except OSError:
+                pass
+            _unlink(got)
+        return out
+
+    def add_orphan(self, update_id, msg):
+        return fsutil.create_exclusive(self.dir / "orphan" / _uname(update_id, ".json"),
+                                       json.dumps(msg).encode("utf-8"))
+
+    def orphans(self):
+        out = []
+        for p in self._glob("orphan", "*.json"):
+            d = fsutil.read_json(p)
+            if isinstance(d, dict):
+                d["update_id"] = int(p.stem)
+                out.append(d)
+        return out
+
+    # updates
+    def mark_seen(self, update_id):
+        return fsutil.create_exclusive(self.dir / "seen" / str(int(update_id)), b"")
+
+    def get_offset(self):
+        try:
+            return int((self.dir / "offset").read_text(encoding="utf-8").strip())
+        except (OSError, ValueError):
+            return 0
+
+    def set_offset(self, n):
+        fsutil.atomic_write_json(self.dir / "offset", int(n))
+
+    # accounts
+    def accounts(self):
+        d = fsutil.read_json(self.dir / "accounts.json", [])
+        out = []
+        for a in d if isinstance(d, list) else []:
+            if isinstance(a, str) and a not in out:
+                out.append(a)
+        return out
+
+    def add_account(self, config_dir):
+        accts = self.accounts()
+        if config_dir not in accts:
+            accts.append(config_dir)
+            fsutil.atomic_write_json(self.dir / "accounts.json", accts)
+
+    # jobs and pairing
+    def write_job(self, job):
+        p = self.dir / "jobs" / (secrets.token_hex(6) + ".json")
+        fsutil.atomic_write_json(p, job)
+        return p
+
+    def pairing(self):
+        return fsutil.read_json(self.dir / "pairing.json")
+
+    def set_pairing(self, d):
+        if d is None:
+            _unlink(self.dir / "pairing.json")
+        else:
+            fsutil.atomic_write_json(self.dir / "pairing.json", d)
+
+    # maintenance (never touches taken/)
+    def prune(self, now):
+        cutoff = now - DAY
+        for sub in ("seen", "orphan", "closed"):
+            try:
+                entries = list((self.dir / sub).iterdir())
+            except OSError:
+                continue
+            for p in entries:
+                if p.is_file() and _mtime(p) < cutoff:
+                    _unlink(p)
+        for c in self._cards():
+            p = self.dir / "cards" / (c["card_id"] + ".json")
+            if c.get("status") == "closed" and _mtime(p) < cutoff:
+                _unlink(p)
