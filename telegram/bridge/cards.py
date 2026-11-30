@@ -1,6 +1,6 @@
 """Telegram card rendering, secret redaction and callback data.
 
-All text is plain (no parse_mode) and capped at 4096 characters.
+All text is plain (no parse_mode) and capped at 4096 UTF-16 units.
 """
 import json
 import re
@@ -9,9 +9,13 @@ MAX_TEXT = 4096
 BODY_LIMIT = 3500
 BTN_LIMIT = 60
 
+_KEY = r"[A-Za-z0-9_-]*(?:password|passwd|pwd|token|secret|api[_-]?key)"
 _REDACTIONS = [
-    (re.compile(r"(?i)\b(password|passwd|pwd|token|secret|api[_-]?key)(\s*[=:]\s*)\S+"), r"\1\2***"),
-    (re.compile(r"(Authorization:\s*)\S+(\s+\S+)?"), r"\1***"),
+    (re.compile(r"(?i)(authorization[\"']?[ \t]*[:=][ \t]*[\"']?)"
+                r"(?:(?:bearer|basic|digest|token|negotiate)[ \t]+)?[^\s\"',]+"), r"\1***"),
+    (re.compile(r"(?i)\bbearer[ \t]+[^\s\"',]+"), "Bearer ***"),
+    (re.compile(r"(?i)\b(" + _KEY + r")([\"']?[ \t]*[=:][ \t]*)"
+                r"(?:\"[^\"\n]*\"?|'[^'\n]*'?|[^\s\"']\S*)"), r"\1\2***"),
     (re.compile(r"sk-[A-Za-z0-9_-]{16,}"), "***"),
     (re.compile(r"ghp_[A-Za-z0-9]{20,}"), "***"),
     (re.compile(r"xox[abpr]-[A-Za-z0-9-]{10,}"), "***"),
@@ -34,6 +38,15 @@ def _clean(text):
     return text.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
 
 
+def _u16(s):
+    return len(s.encode("utf-16-le")) // 2
+
+
+def _cut(text, limit):
+    """Cut to at most `limit` UTF-16 units without splitting a pair."""
+    return text.encode("utf-16-le")[: limit * 2].decode("utf-16-le", "ignore")
+
+
 def redact(text):
     text = _clean(text)
     for rx, repl in _REDACTIONS:
@@ -43,15 +56,15 @@ def redact(text):
 
 def truncate(text, limit=BODY_LIMIT):
     text = _clean(text)
-    if len(text) <= limit:
+    if _u16(text) <= limit:
         return text, False
-    return text[:limit] + "…", True
+    return _cut(text, limit) + "…", True
 
 
 def _compose(prefix, body):
     """prefix + redacted body, truncated so the whole stays within 4096."""
     prefix = _clean(prefix)
-    room = max(0, min(BODY_LIMIT, MAX_TEXT - len(prefix) - 1))
+    room = max(0, min(BODY_LIMIT, MAX_TEXT - _u16(prefix) - 1))
     body, cut = truncate(redact(body), room)
     return prefix + body, cut
 
@@ -80,27 +93,39 @@ def _more(card_id, rows, cut):
 
 def _label(text):
     text = _clean(text)
-    return text if len(text) <= BTN_LIMIT else text[:BTN_LIMIT] + "…"
+    return text if _u16(text) <= BTN_LIMIT else _cut(text, BTN_LIMIT) + "…"
+
+
+def _dict(x):
+    return x if isinstance(x, dict) else {}
+
+
+def _list(x):
+    return x if isinstance(x, list) else []
 
 
 def _suggestion_label(s):
     kind = s.get("type")
     if kind == "addRules":
         parts = []
-        for r in s.get("rules") or []:
-            name = r.get("toolName", "?")
+        for r in _list(s.get("rules")):
+            if not isinstance(r, dict):
+                continue
+            name = str(r.get("toolName", "?"))
             parts.append("%s(%s)" % (name, r["ruleContent"]) if r.get("ruleContent") else name)
         base = "Always allow " + ", ".join(parts)
     elif kind == "setMode":
         base = "Always allow: switch to %s mode" % s.get("mode", "?")
     else:
         base = "Always allow (%s)" % kind
-    return _label(base + _DEST.get(s.get("destination"), ""))
+    return _label(redact(base + _DEST.get(s.get("destination"), "")))
 
 
 def _summary(tool, inp):
+    if inp is None:
+        return "(no input)"
     if not isinstance(inp, dict):
-        return json.dumps(inp, ensure_ascii=False)
+        return json.dumps(inp, ensure_ascii=False, default=str)
     if tool == "Bash":
         out = str(inp.get("command", ""))
         if inp.get("description"):
@@ -110,16 +135,17 @@ def _summary(tool, inp):
         out = str(inp.get("file_path", ""))
         excerpt = inp.get("new_string") or inp.get("content") or ""
         if excerpt:
-            out += "\n\n" + str(excerpt)[:300]
+            out += "\n\n" + redact(str(excerpt))[:300]
         return out
-    return json.dumps(inp, ensure_ascii=False, separators=(",", ":"))
+    return json.dumps(inp, ensure_ascii=False, separators=(",", ":"), default=str)
 
 
 def permission_card(card_id, payload):
+    payload = _dict(payload)
     tool = _clean(payload.get("tool_name", "?"))[:100]
     text, cut = _compose("🔐 %s\n\n" % tool, _summary(payload.get("tool_name"), payload.get("tool_input")))
     rows = [_btn(card_id, "Allow", "a")]
-    for i, s in enumerate(payload.get("permission_suggestions") or []):
+    for i, s in enumerate(_list(payload.get("permission_suggestions"))):
         if isinstance(s, dict):
             rows.append(_btn(card_id, _suggestion_label(s), "s%d" % i))
     rows.append(_btn(card_id, "Deny", "d"))
@@ -129,18 +155,26 @@ def permission_card(card_id, payload):
 
 
 def question_card(card_id, payload):
-    qs = (payload.get("tool_input") or {}).get("questions") or []
+    qs = _list(_dict(_dict(payload).get("tool_input")).get("questions"))
+    valid = [q for q in qs if isinstance(q, dict)]
+    if not valid:
+        return "❓ Claude has a question (open the terminal to see it)", {"inline_keyboard": []}
     lines, rows = [], []
     for qi, q in enumerate(qs):
-        num = "%d. " % (qi + 1) if len(qs) > 1 else ""
+        if not isinstance(q, dict):
+            continue
+        num = "%d. " % (qi + 1) if len(valid) > 1 else ""
         head = q.get("header")
         lines.append("❓ %s%s%s" % (num, "%s: " % head if head else "", q.get("question", "")))
-        for oi, o in enumerate(q.get("options") or []):
-            line = "• %s" % o.get("label", "")
+        for oi, o in enumerate(_list(q.get("options"))):
+            if not isinstance(o, dict):
+                continue
+            name = str(o.get("label") or "").strip()
+            line = "• %s" % name
             if o.get("description"):
                 line += " — %s" % o["description"]
             lines.append(line)
-            rows.append(_btn(card_id, _label(o.get("label", "")), "q%d.%d" % (qi, oi)))
+            rows.append(_btn(card_id, _label(name) or "Option %d" % (oi + 1), "q%d.%d" % (qi, oi)))
         rows.append(_btn(card_id, "✏️ Type an answer", "t%d" % qi))
         lines.append("")
     text, cut = _compose("", "\n".join(lines).rstrip())
@@ -149,8 +183,8 @@ def question_card(card_id, payload):
 
 
 def plan_card(card_id, payload):
-    plan = (payload.get("tool_input") or {}).get("plan", "")
-    text, cut = _compose("📋 Plan ready for approval\n\n", plan)
+    plan = _dict(_dict(payload).get("tool_input")).get("plan", "")
+    text, cut = _compose("📋 Plan ready for approval\n\n", plan if plan else "(empty plan)")
     rows = [
         _btn(card_id, "Approve (auto mode)", "pa"),
         _btn(card_id, "Approve (manually approve edits)", "pm"),
