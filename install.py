@@ -165,6 +165,8 @@ FOCUS_KEY = r"Software\Classes\claude-focus"
 
 def register_focus_protocol() -> None:
     """Windows: clicking a toast opens claude-focus:..., which focus.pyw handles."""
+    if os.environ.get("CT_SKIP_REGISTRY") == "1":  # tests: never touch the real HKCU key
+        return
     import winreg
     pythonw = Path(sys.executable).with_name("pythonw.exe")
     if not pythonw.exists():
@@ -180,6 +182,8 @@ def register_focus_protocol() -> None:
 
 
 def unregister_focus_protocol() -> None:
+    if os.environ.get("CT_SKIP_REGISTRY") == "1":
+        return
     import winreg
     for sub in (r"\shell\open\command", r"\shell\open", r"\shell", ""):
         try:
@@ -314,35 +318,43 @@ def real_python() -> str:
 def current_sid() -> str | None:
     # Never %USERNAME%: on a domain machine it can resolve to the computer account.
     try:
-        out = subprocess.run(["whoami", "/user", "/fo", "csv", "/nh"], capture_output=True, text=True, timeout=15).stdout
-        sid = out.strip().split(",")[1].strip().strip('"')
+        # whoami writes the OEM code page; decode bytes ourselves so a non-ASCII name can't raise.
+        out = subprocess.run(["whoami", "/user", "/fo", "csv", "/nh"], capture_output=True, timeout=15).stdout
+        sid = out.decode("ascii", "replace").strip().split(",")[1].strip().strip('"')
         return sid if sid.startswith("S-") else None
-    except (OSError, subprocess.SubprocessError, IndexError):
+    except (OSError, subprocess.SubprocessError, ValueError, IndexError, AttributeError):
         return None
 
 
 def ensure_data_dir() -> None:
-    if DATA_DIR.is_dir():
-        return
-    DATA_DIR.mkdir(parents=True)
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
     if not WINDOWS:
         DATA_DIR.chmod(0o700)
         return
+    marker = DATA_DIR / ".acl-ok"
+    if marker.exists():
+        return  # ACL already applied once; never re-ACL
     sid = current_sid()
     if not sid:
-        print(f"  ! could not determine your SID; {DATA_DIR} keeps default permissions (it will hold your bot token)")
+        print(f"  ! could not determine your SID; {DATA_DIR} keeps default permissions (retried on next install)")
         return
-    r = subprocess.run(["icacls", str(DATA_DIR), "/inheritance:r", "/grant:r", f"*{sid}:(OI)(CI)F"],
-                       capture_output=True, text=True)
-    if r.returncode:
-        print(f"  ! icacls failed on {DATA_DIR}; check its permissions")
+    try:
+        r = subprocess.run(["icacls", str(DATA_DIR), "/inheritance:r", "/grant:r", f"*{sid}:(OI)(CI)F"],
+                           capture_output=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        r = None
+    if r is None or r.returncode != 0:
+        print(f"  ! icacls failed on {DATA_DIR}; check its permissions (retried on next install)")
+        return
+    marker.write_text("", encoding="ascii")
 
 
 def install_telegram(add_path: bool) -> None:
     code = DEST / "telegram"
     shutil.rmtree(code, ignore_errors=True)  # code only; user data lives in telegram-data
     shutil.copytree(REPO / "telegram", code, dirs_exist_ok=True,
-                    ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.env", "marketplace"))
+                    ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.env", "marketplace", "projects.json",
+                                                "backup.json", ".credentials.json", "telegram-data"))
     ensure_data_dir()
     if not WINDOWS:
         (code / "tg.py").chmod((code / "tg.py").stat().st_mode | stat.S_IXUSR)

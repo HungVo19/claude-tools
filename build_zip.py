@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Build dist/claude-tools.zip for machines without git access."""
 import zipfile
+from fnmatch import fnmatch
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent
@@ -12,7 +13,7 @@ out.parent.mkdir(exist_ok=True)
 with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
     for path in sorted(REPO.rglob("*")):
         rel = path.relative_to(REPO)
-        if path.is_dir() or SKIP_DIRS & set(rel.parts) or path.name in SKIP_NAMES or path.suffix in {".bak", ".tmp", ".env"}:
+        if path.is_dir() or SKIP_DIRS & set(rel.parts) or path.name in SKIP_NAMES or path.suffix in {".bak", ".tmp"} or fnmatch(path.name, "*.env"):
             continue
         info = zipfile.ZipInfo.from_file(path, Path("claude-tools") / rel)
         if path.suffix in {".sh", ".py"}:

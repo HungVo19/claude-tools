@@ -11,7 +11,7 @@ sys.path.insert(0, str(REPO))
 
 
 def run_install(home, *args):
-    env = {**os.environ, "USERPROFILE": str(home), "HOME": str(home), "CLAUDE_CONFIG_DIR": ""}
+    env = {**os.environ, "USERPROFILE": str(home), "HOME": str(home), "CLAUDE_CONFIG_DIR": "", "CT_SKIP_REGISTRY": "1"}
     return subprocess.run([sys.executable, str(REPO / "install.py"), *args, "--no-path"],
                           env=env, capture_output=True, text=True, timeout=120)
 
@@ -123,6 +123,52 @@ class InstallTest(unittest.TestCase):
         ps = (REPO / "notify" / "notify.ps1").read_text(encoding="utf-8")
         for typ in ("subagent", "workflow", "teammate"):
             self.assertIn(typ, ps)
+
+
+class SidAndZipTest(unittest.TestCase):
+    def test_non_ascii_whoami_does_not_crash_and_no_marker(self):
+        import install
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as td:
+            data = Path(td) / "telegram-data"
+            fake = subprocess.CompletedProcess([], 0, stdout=b"\xe9\xff\x81 not csv", stderr=b"")
+            with mock.patch.object(install, "DATA_DIR", data), mock.patch.object(install, "WINDOWS", True), \
+                    mock.patch.object(install.subprocess, "run", return_value=fake) as run:
+                install.ensure_data_dir()
+            self.assertTrue(data.is_dir())
+            self.assertFalse((data / ".acl-ok").exists())
+            self.assertEqual(run.call_count, 1)  # whoami only, icacls never reached
+
+    def test_acl_marker_written_only_after_icacls_ok(self):
+        import install
+        from unittest import mock
+        ok = subprocess.CompletedProcess([], 0, stdout=b'"u","S-1-5-21-1"\r\n', stderr=b"")
+        bad = subprocess.CompletedProcess([], 5, stdout=b"", stderr=b"")
+        with tempfile.TemporaryDirectory() as td:
+            data = Path(td) / "telegram-data"
+            with mock.patch.object(install, "DATA_DIR", data), mock.patch.object(install, "WINDOWS", True):
+                with mock.patch.object(install.subprocess, "run", side_effect=[ok, bad]):
+                    install.ensure_data_dir()
+                self.assertFalse((data / ".acl-ok").exists())
+                with mock.patch.object(install.subprocess, "run", side_effect=[ok, ok]):
+                    install.ensure_data_dir()
+                self.assertTrue((data / ".acl-ok").exists())
+                with mock.patch.object(install.subprocess, "run") as run:
+                    install.ensure_data_dir()
+                run.assert_not_called()
+
+    def test_zip_skips_plain_dotenv(self):
+        import zipfile
+        env_file = REPO / "telegram" / ".env"
+        self.assertFalse(env_file.exists())
+        env_file.write_text("X=1")
+        try:
+            subprocess.run([sys.executable, str(REPO / "build_zip.py")], capture_output=True, check=True, timeout=60)
+            names = zipfile.ZipFile(REPO / "dist" / "claude-tools.zip").namelist()
+        finally:
+            env_file.unlink()
+        self.assertFalse([n for n in names if n.endswith(".env")])
+        self.assertTrue([n for n in names if n.endswith("install.py")])
 
 
 if __name__ == "__main__":
