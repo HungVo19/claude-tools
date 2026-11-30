@@ -2,6 +2,7 @@ import json
 import os
 import time
 import unittest
+import unittest.mock
 
 import hook
 from bridge import config, paths, state
@@ -67,6 +68,30 @@ class HookTests(unittest.TestCase):
             run(p2)
             self.assertIsNone(st.get_session(p["session_id"]))
             self.assertEqual(st.get_session(p2["session_id"])["topic_id"], 99)
+
+    def test_clear_never_writes_new_sid_with_old_secret(self):
+        with temp_data_dir():
+            st = setup_project()
+            p = make_payload("SessionStart", source="startup")
+            run(p)
+            old_secret = st.get_session(p["session_id"])["secret"]
+            st.deliver(p["session_id"], 8, "sent before clear")
+            p2 = make_payload("SessionStart", source="clear")
+            writes = []
+            orig = state.ProjectState.put_session
+
+            def spy(self_, info):
+                writes.append((info.get("session_id"), info.get("secret")))
+                return orig(self_, info)
+
+            with unittest.mock.patch.object(state.ProjectState, "put_session", spy):
+                out, _ = run(p2)
+            new_secret = st.get_session(p2["session_id"])["secret"]
+            self.assertNotEqual(new_secret, old_secret)
+            self.assertIn(new_secret, out)
+            self.assertNotIn((p2["session_id"], old_secret), writes)
+            self.assertTrue(writes)
+            self.assertEqual(st.take_inbox(p2["session_id"]), ["sent before clear"])
 
     def test_bad_session_id_ignored(self):
         with temp_data_dir():

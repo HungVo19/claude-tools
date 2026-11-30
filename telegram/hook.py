@@ -154,10 +154,12 @@ def _write_session(st, p, sid, env, proc_info, source, cur_id):
         else Path.home() / ".claude"
     pid, start = proc_info
     existing = st.get_session(sid)
+    # clear: a fresh secret, in the new id's very first write (never the old one)
+    fresh = secrets.token_hex(8) if source == "clear" else None
     if source == "clear" and start is not None:
         old = st.session_by_proc(pid, start)
         if old and old.get("session_id") != sid:
-            st.migrate_session(old["session_id"], sid)
+            st.migrate_session(old["session_id"], sid, secret=fresh)
             existing = st.get_session(sid)
         try:
             _clear_elsewhere(cur_id, pid, start)
@@ -168,7 +170,7 @@ def _write_session(st, p, sid, env, proc_info, source, cur_id):
     session = {
         "session_id": sid, "config_dir": str(cfg_dir), "account": accounts.account_label(cfg_dir),
         "cwd": p["cwd"], "claude_pid": pid, "claude_start": start,
-        "topic_id": prev.get("topic_id"), "secret": prev.get("secret"),
+        "topic_id": prev.get("topic_id"), "secret": fresh or prev.get("secret"),
         "heartbeat": time.time(),
         "last_nudge": 0 if source == "clear" else prev.get("last_nudge", 0),
         "title": title if isinstance(title, str) and title else None,
@@ -181,7 +183,7 @@ def _write_session(st, p, sid, env, proc_info, source, cur_id):
 def _session_start(st, p, sid, env, proc_info, cur_id):
     source = p.get("source")
     s = _write_session(st, p, sid, env, proc_info, source, cur_id)
-    if source == "clear" or not s.get("secret"):
+    if not s.get("secret"):
         s["secret"] = secrets.token_hex(8)
         st.put_session(s)
     return json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart",

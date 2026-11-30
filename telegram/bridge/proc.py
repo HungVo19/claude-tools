@@ -34,40 +34,44 @@ if _WIN:
     _k32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PE32)]
 
 
+def _filetime(h):
+    c, e, k, u = (wintypes.FILETIME() for _ in range(4))
+    if not _k32.GetProcessTimes(h, c, e, k, u):
+        return None
+    return (c.dwHighDateTime << 32) | c.dwLowDateTime
+
+
 def start_time(pid):
     """Creation FILETIME of pid as an int, or None."""
-    if not _WIN:
+    if not _WIN or not isinstance(pid, int) or isinstance(pid, bool):
         return None
     h = _k32.OpenProcess(_QUERY_LIMITED, False, pid)
     if not h:
         return None
     try:
-        c, e, k, u = (wintypes.FILETIME() for _ in range(4))
-        if not _k32.GetProcessTimes(h, c, e, k, u):
-            return None
-        return (c.dwHighDateTime << 32) | c.dwLowDateTime
-    finally:
-        _k32.CloseHandle(h)
-
-
-def _exited(pid):
-    """True when pid has exited. A process object lingers while anyone holds a
-    handle to it, and GetProcessTimes still answers for it then."""
-    h = _k32.OpenProcess(_QUERY_LIMITED, False, pid)
-    if not h:
-        return True
-    try:
-        code = wintypes.DWORD()
-        if not _k32.GetExitCodeProcess(h, ctypes.byref(code)):
-            return False  # unknown is not "gone"
-        return code.value != _STILL_ACTIVE
+        return _filetime(h)
     finally:
         _k32.CloseHandle(h)
 
 
 def is_alive(pid, start):
-    st = start_time(pid)
-    return st is not None and st == start and not _exited(pid)
+    """True while pid is running and was created at `start`. Checks the exit code
+    too: a process object lingers while anyone holds a handle to it, and
+    GetProcessTimes still answers for it then. One OpenProcess for both reads."""
+    if not _WIN or not isinstance(pid, int) or isinstance(pid, bool) or start is None:
+        return False
+    h = _k32.OpenProcess(_QUERY_LIMITED, False, pid)
+    if not h:
+        return False
+    try:
+        if _filetime(h) != start:
+            return False
+        code = wintypes.DWORD()
+        if not _k32.GetExitCodeProcess(h, ctypes.byref(code)):
+            return True  # unknown is not "gone"
+        return code.value == _STILL_ACTIVE
+    finally:
+        _k32.CloseHandle(h)
 
 
 def _snapshot():

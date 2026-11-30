@@ -1,6 +1,7 @@
 import os
 import sys
 import unittest
+from unittest import mock
 
 from bridge import proc
 
@@ -45,6 +46,28 @@ class ProcTests(unittest.TestCase):
         finally:
             if p.poll() is None:
                 p.kill()
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows only")
+    def test_is_alive_opens_the_process_once(self):
+        real = proc._k32
+        opens = []
+
+        class Spy:
+            def __getattr__(self, name):
+                return getattr(real, name)
+
+            def OpenProcess(self, *a):
+                opens.append(a)
+                return real.OpenProcess(*a)
+
+        st = proc.start_time(os.getpid())
+        with mock.patch.object(proc, "_k32", Spy()):
+            self.assertTrue(proc.is_alive(os.getpid(), st))
+        self.assertEqual(len(opens), 1)
+
+    def test_is_alive_rejects_non_int_pid(self):
+        self.assertFalse(proc.is_alive(None, 1))
+        self.assertFalse(proc.is_alive("12", 1))
 
     @unittest.skipUnless(sys.platform == "win32", "Windows only")
     def test_image_names_include_self(self):

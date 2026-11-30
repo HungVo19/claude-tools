@@ -15,6 +15,17 @@ import threading
 import time
 import traceback
 
+if __name__ == "__main__":  # stderr may be shown to the user: silence it before anything else
+    try:
+        _devnull = open(os.devnull, "w")
+        sys.stderr = _devnull
+    except Exception:
+        pass
+    try:
+        os.dup2(_devnull.fileno(), 2)  # also native writes to fd 2
+    except Exception:
+        pass
+
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 try:  # a broken or half-written install must still exit 0 silently
@@ -100,23 +111,30 @@ def _heartbeat(s):
     return hb if isinstance(hb, (int, float)) and not isinstance(hb, bool) else 0
 
 
-def find_session(cfg, ancestors=None):
-    """(ProjectState, session) for the newest session, in any configured project,
-    whose claude process is one of our ancestors; None if there is none."""
+def find_session(cfg, ancestors=None, nearest_claude=None):
+    """(ProjectState, session) for our own claude, or None.
+
+    Walks our ancestors nearest first and takes the first one that has any
+    session in a configured project (newest heartbeat among that one's). A
+    claude nested in another session must never adopt the outer session, so the
+    walk stops at `nearest_claude` (the nearest claude-named ancestor) even when
+    that one has no session yet."""
     anc = _own_ancestors() if ancestors is None else ancestors
-    pairs = {(pid, st) for pid, st in anc if st is not None}
     projects = getattr(cfg, "projects", None)
-    if not pairs or not isinstance(projects, dict):
+    if not anc or not isinstance(projects, dict):
         return None
-    best = None
+    by_pair = {}
     for root in projects:
         st = state.ProjectState(paths.project_id(root))
         for s in st.all_sessions():
-            if (s.get("claude_pid"), s.get("claude_start")) not in pairs:
-                continue
-            if best is None or _heartbeat(s) > _heartbeat(best[1]):
-                best = (st, s)
-    return best
+            by_pair.setdefault((s.get("claude_pid"), s.get("claude_start")), []).append((st, s))
+    for pair in anc:
+        pair = tuple(pair)
+        if pair[1] is not None and pair in by_pair:
+            return max(by_pair[pair], key=lambda m: _heartbeat(m[1]))
+        if nearest_claude is not None and pair == tuple(nearest_claude):
+            return None
+    return None
 
 
 def _load(cfg_loader):
@@ -201,12 +219,9 @@ def run(stop, out=sys.stdout, tick=1.0, clock=time.monotonic, cfg_loader=None,
     names_fn = names_fn or proc.image_names
     wait = wait or stop.wait
 
-    anc = []
-    try:
-        anc = list(ancestors_fn(os.getpid()) or [])
-    except Exception:
-        _log_exc("ancestors")
-    claude = _claude_by_name(anc, names_fn)  # replaced by the session's pair once found
+    anc = _ancestors(ancestors_fn)  # our parent chain never changes; retried only if empty
+    named = _claude_by_name(anc, names_fn)
+    claude = named  # replaced by the session's pair once found
 
     workers = _Workers(worker_factory, cfg_loader, clock)
     cfg, loaded, resolved, found, misses = None, None, None, None, 0
@@ -222,8 +237,13 @@ def run(stop, out=sys.stdout, tick=1.0, clock=time.monotonic, cfg_loader=None,
                 _log_exc("workers")
             try:
                 if resolved is None or now - resolved >= RESOLVE_EVERY:
+                    if resolved is not None and not anc:  # the startup lookup failed: retry
+                        anc = _ancestors(ancestors_fn)
+                        named = _claude_by_name(anc, names_fn)
+                        if found is None:
+                            claude = named
                     resolved = now
-                    found = find_session(cfg, anc)
+                    found = find_session(cfg, anc, named)
                 if found is not None:
                     claude = (found[1].get("claude_pid"), found[1].get("claude_start"))
             except Exception:
@@ -236,7 +256,7 @@ def run(stop, out=sys.stdout, tick=1.0, clock=time.monotonic, cfg_loader=None,
             except Exception:
                 _log_exc("alive")
             try:
-                found = _deliver(found, cfg, anc, out)
+                found = _deliver(found, cfg, anc, named, out)
             except Exception:
                 _log_exc("deliver")
             wait(tick)
@@ -245,7 +265,15 @@ def run(stop, out=sys.stdout, tick=1.0, clock=time.monotonic, cfg_loader=None,
         workers.stop_all()
 
 
-def _deliver(found, cfg, anc, out):
+def _ancestors(ancestors_fn):
+    try:
+        return [tuple(a) for a in ancestors_fn(os.getpid()) or []]
+    except Exception:
+        _log_exc("ancestors")
+        return []
+
+
+def _deliver(found, cfg, anc, named, out):
     """Print the session's inbox. Reads the secret fresh from the session file;
     re-resolves at once when that file is gone (/clear moved it to a new id).
     Returns the (possibly re-resolved) session."""
@@ -254,7 +282,7 @@ def _deliver(found, cfg, anc, out):
     st, s = found
     cur = st.get_session(s.get("session_id"))
     if cur is None:
-        found = find_session(cfg, anc)
+        found = find_session(cfg, anc, named)
         if found is None:
             return None
         st, cur = found
@@ -270,10 +298,6 @@ def _deliver(found, cfg, anc, out):
 
 if __name__ == "__main__":
     try:
-        try:
-            sys.stderr = open(os.devnull, "w")  # stderr may be shown to the user too
-        except Exception:
-            pass
         try:
             sys.stdout.reconfigure(encoding="utf-8", errors="replace", newline="\n",
                                   line_buffering=True)  # LF only: no stray \r in a line

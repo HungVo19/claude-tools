@@ -97,7 +97,10 @@ class ProjectState:
                 return s
         return None
 
-    def migrate_session(self, old, new):
+    def migrate_session(self, old, new, **overrides):
+        """Move a session to a new id (/clear): its record, held and inbox text,
+        and open cards. `overrides` go into the new record's very first write
+        (the hook passes the new secret, so the new id never carries the old one)."""
         o = self.get_session(old)
         if o is None or old == new or _bad(new):
             return
@@ -106,8 +109,10 @@ class ProjectState:
         merged.update(n)
         merged["session_id"] = new
         merged["topic_id"] = n["topic_id"] if n.get("topic_id") is not None else o.get("topic_id")
+        merged.update(overrides)
         self.put_session(merged)
         self._move_files(self._glob("held/" + old, "*.txt"), self.dir / "held" / new)
+        self._move_files(self._glob("inbox/" + old, "*.txt"), self.dir / "inbox" / new)
         for c in self._cards():
             if c.get("session_id") == old and not self._closed(c["card_id"]):
                 c["session_id"] = new

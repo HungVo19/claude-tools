@@ -1,5 +1,6 @@
 import io
 import os
+import sys
 import threading
 import unittest
 from unittest import mock
@@ -264,13 +265,18 @@ class RunTests(unittest.TestCase):
             def on_tick(n):
                 if n == 2:
                     cfgs["now"] = make_cfg("D:/p/a")
+                if n == 62:  # after the t=60 reload, while run is still looping
+                    by_root = {w.project.root: w for w in h.workers}
+                    self.assertTrue(by_root["D:/p/b"].stop.is_set())
+                    self.assertFalse(by_root["D:/p/a"].stop.is_set())
+                    checked.append(n)
 
+            checked = []
             h = Harness(ticks=65, on_tick=on_tick)
             h.loader = lambda: cfgs["now"]
             h.run()
-            by_root = {w.project.root: w for w in h.workers}
+            self.assertEqual(checked, [62])
             self.assertEqual(len(h.workers), 2)
-            self.assertTrue(by_root["D:/p/b"].stop.is_set())
             self.assertEqual(h.n, 65)
 
     def test_empty_reload_keeps_last_good_config(self):
@@ -280,10 +286,15 @@ class RunTests(unittest.TestCase):
             def on_tick(n):
                 if n == 2:
                     cfgs["now"] = config.Config(None, {})  # unreadable projects.json
+                if n == 64:  # after the t=60 reload returned the empty config
+                    self.assertFalse(h.workers[0].stop.is_set())
+                    checked.append(n)
 
+            checked = []
             h = Harness(ticks=65, on_tick=on_tick)
             h.loader = lambda: cfgs["now"]
             h.run()
+            self.assertEqual(checked, [64])
             self.assertEqual(len(h.workers), 1)
             self.assertEqual(h.n, 65)
 
@@ -301,6 +312,73 @@ class RunTests(unittest.TestCase):
             h.loader = lambda: cfgs["now"]
             h.run()
             self.assertEqual(len(h.workers), 1)
+
+    def test_nested_claude_never_adopts_the_outer_session(self):
+        with temp_data_dir():
+            inner, outer = (5000, 300), CLAUDE
+            anc = [(4242, 50), inner, (6000, 200), outer, (1, 5)]
+            names = lambda: {4242: "bash.exe", inner[0]: "claude.exe", 6000: "bash.exe",
+                             outer[0]: "claude.exe", 1: "explorer.exe"}
+            st = st_for("D:/p/a")
+            put(st, "outer", pair=outer, heartbeat=999)
+            st.deliver("outer", 10, "for the outer session")
+
+            def on_tick(n):
+                if n == 3:
+                    self.assertEqual(h.out.getvalue(), "")
+                    put(st, "inner", secret=SECRET2, pair=inner, heartbeat=1)
+                    st.deliver("inner", 11, "for the inner session")
+
+            h = Harness(make_cfg("D:/p/a"), ticks=12, on_tick=on_tick, names=names, anc=anc)
+            h.run()
+            self.assertEqual(h.lines(),
+                             ["Telegram reply from the user [%s]: for the inner session" % SECRET2])
+            self.assertEqual(st.take_inbox("outer"), ["for the outer session"])
+
+    def test_find_session_takes_nearest_matching_ancestor(self):
+        with temp_data_dir():
+            inner, outer = (5000, 300), CLAUDE
+            anc = [(4242, 50), inner, outer]
+            st = st_for("D:/p/a")
+            put(st, "outer", pair=outer, heartbeat=999)
+            put(st, "inner-old", pair=inner, heartbeat=1)
+            put(st, "inner-new", pair=inner, heartbeat=2)
+            got = monitor.find_session(make_cfg("D:/p/a"), ancestors=anc)
+            self.assertEqual(got[1]["session_id"], "inner-new")
+            st.remove_session("inner-old")
+            st.remove_session("inner-new")
+            self.assertIsNone(monitor.find_session(make_cfg("D:/p/a"), ancestors=anc,
+                                                   nearest_claude=inner))
+            self.assertEqual(monitor.find_session(make_cfg("D:/p/a"), ancestors=anc)[1]
+                             ["session_id"], "outer")  # no name info: nearest match wins
+
+    def test_empty_ancestors_at_start_are_retried(self):
+        with temp_data_dir():
+            st = st_for("D:/p/a")
+            put(st, "s1")
+            st.deliver("s1", 10, "hello")
+            calls = []
+
+            def anc_fn(pid):
+                calls.append(pid)
+                return [] if len(calls) == 1 else list(ANC)
+
+            h = Harness(make_cfg("D:/p/a"), ticks=8)
+            monitor.run(h.stop, out=h.out, tick=1.0, clock=h.clock, cfg_loader=h.loader,
+                        worker_factory=h.factory, ancestors_fn=anc_fn, alive_fn=h.alive,
+                        names_fn=h.names, wait=h.wait)
+            self.assertEqual(h.lines(), ["Telegram reply from the user [%s]: hello" % SECRET])
+            self.assertEqual(len(calls), 2)  # retried once on the 5 s tick, then kept
+
+    def test_clear_migration_delivers_under_new_sid_with_new_secret(self):
+        with temp_data_dir():
+            st = st_for("D:/p/a")
+            put(st, "old")
+            st.deliver("old", 10, "sent before clear")
+            st.migrate_session("old", "new", secret=SECRET2)  # what SessionStart(clear) does
+            h = Harness(make_cfg("D:/p/a"), ticks=3).run()
+            self.assertEqual(h.lines(),
+                             ["Telegram reply from the user [%s]: sent before clear" % SECRET2])
 
     def test_claude_ancestor_dying_returns(self):
         with temp_data_dir():
@@ -379,6 +457,25 @@ class RunTests(unittest.TestCase):
             text = (d / "monitor.log").read_text(encoding="utf-8")
             self.assertLess(len(text), 1000)
             self.assertIn("fresh", text)
+
+
+class MainTests(unittest.TestCase):
+    def test_stderr_silenced_before_bridge_imports(self):
+        import shutil
+        import subprocess
+        import tempfile
+        d = tempfile.mkdtemp(prefix="ct-mon-main-")
+        try:
+            shutil.copy(monitor.__file__, d)
+            os.mkdir(os.path.join(d, "bridge"))
+            with open(os.path.join(d, "bridge", "__init__.py"), "w") as f:
+                f.write("import os, sys\nsys.stderr.write('py-stderr')\n"
+                        "os.write(2, b'fd-stderr')\nraise ImportError('broken')\n")
+            r = subprocess.run([sys.executable, os.path.join(d, "monitor.py")],
+                               capture_output=True, timeout=30)
+            self.assertEqual((r.returncode, r.stdout, r.stderr), (0, b"", b""))
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
 
 
 if __name__ == "__main__":

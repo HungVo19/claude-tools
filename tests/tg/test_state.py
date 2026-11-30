@@ -82,6 +82,16 @@ class StateTests(unittest.TestCase):
             self.assertEqual((n["topic_id"], n["secret"]), (7, "x"))
             s.migrate_session("gone", "new")  # missing old: no raise
 
+    def test_migrate_moves_inbox_and_applies_overrides(self):
+        with temp_data_dir():
+            s = state.ProjectState("p")
+            s.put_session(sess("old", topic=7, secret="x"))
+            s.deliver("old", 4, "waiting text")
+            s.migrate_session("old", "new", secret="z")
+            self.assertEqual(s.get_session("new")["secret"], "z")
+            self.assertEqual(s.take_inbox("old"), [])
+            self.assertEqual(s.take_inbox("new"), ["waiting text"])
+
     def test_session_by_proc_matches_pid_and_start(self):
         with temp_data_dir():
             s = state.ProjectState("p")
