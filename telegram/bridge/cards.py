@@ -2,6 +2,7 @@
 
 All text is plain (no parse_mode) and capped at 4096 UTF-16 units.
 """
+import hashlib
 import json
 import re
 
@@ -68,6 +69,12 @@ def _compose(prefix, body):
     room = max(0, min(BODY_LIMIT, MAX_TEXT - _u16(prefix) - 1))
     body, cut = truncate(redact(_clean(body)[:REDACT_INPUT_MAX]), room)
     return prefix + body, cut
+
+
+def input_hash(tool_input):
+    """Short stable hash of a tool input, used to match a card to its tool call."""
+    text = json.dumps(tool_input, sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()[:16]
 
 
 def encode_cb(card_id, action):

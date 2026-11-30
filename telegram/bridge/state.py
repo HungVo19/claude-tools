@@ -128,6 +128,18 @@ class ProjectState:
             c["status"] = "closed"
         return c
 
+    def update_card(self, card_id, **fields):
+        """Merge fields into a card record. The closed marker stays authoritative."""
+        if _bad(card_id):
+            return False
+        p = self.dir / "cards" / (card_id + ".json")
+        c = fsutil.read_json(p)
+        if not isinstance(c, dict):
+            return False
+        c.update(fields)
+        fsutil.atomic_write_json(p, c)
+        return True
+
     def open_cards(self, session_id, main_only=False):
         return [c for c in self._cards()
                 if c.get("status") == "open" and c.get("session_id") == session_id

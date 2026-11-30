@@ -1,8 +1,8 @@
 """Claude Code hook: session lifecycle and Telegram notifications.
 
-Always exits 0, prints nothing except the SessionStart JSON, swallows errors.
+Always exits 0 and swallows errors. Prints nothing except the SessionStart JSON
+and a PermissionRequest decision (bridge.waiter; the only event allowed to wait).
 """
-import hashlib
 import json
 import os
 import re
@@ -15,7 +15,9 @@ from pathlib import Path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 try:  # a broken or half-written install must still exit 0 silently
-    from bridge import accounts, cards, config, fsutil, paths, proc, state
+    from bridge import accounts, cards, config, fsutil, paths, proc, state, waiter
+    from bridge.cards import input_hash
+    from bridge.waiter import MAIN_DEADLINE, SUBAGENT_DEADLINE, wait_for_answer  # noqa: F401
     from bridge.telegram_api import Api, TelegramError
     _OK = True
 except BaseException:
@@ -53,11 +55,6 @@ class _Budgeted:
         if hasattr(self.api, "timeout"):
             self.api.timeout = min(CALL_TIMEOUT, rem)
         return self.api.call(method, **params)
-
-
-def input_hash(tool_input):
-    text = json.dumps(tool_input, sort_keys=True, ensure_ascii=False)
-    return hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()[:16]
 
 
 def _label(session):
@@ -251,6 +248,17 @@ def _notify(st, project, p, sid, env, proc_pair, cur_id, api_factory, t0):
     _network(lambda: _send(st, project, s, api, text, markup), deadline)
 
 
+def _permission(st, project, p, sid, env, proc_pair, cur_id, api_factory):
+    """Posts a card and waits for the answer. Not budgeted: it may wait for hours."""
+    if project.chat_id is None:
+        return ""
+    s = st.get_session(sid)
+    if not isinstance(s, dict):  # started before install: register on first sight
+        s = _write_session(st, p, sid, env, proc_pair(), None, cur_id)
+    return waiter.handle_permission(p, project, st, s, api_factory(project.bot_token),
+                                    topic_fn=ensure_topic)
+
+
 def main(stdin_text, env, api_factory=_default_api, proc_info=None):
     t0 = time.time()
     try:
@@ -284,7 +292,9 @@ def main(stdin_text, env, api_factory=_default_api, proc_info=None):
             _tool_done(st, p, sid)
         elif event == "SessionEnd":
             _session_end(st, p, sid)
-        return ""  # PermissionRequest arrives in a later task
+        elif event == "PermissionRequest":
+            return _permission(st, project, p, sid, env, proc_pair, cur_id, api_factory)
+        return ""
     except BaseException:
         return ""
 
@@ -303,4 +313,4 @@ if __name__ == "__main__":
             sys.stderr.flush()
         except BaseException:
             pass
-        os._exit(0)  # a thread stuck in DNS must not hold the process
+        os._exit(0)  # only after main() returns; a thread stuck in DNS must not hold the process
