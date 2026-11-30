@@ -1,0 +1,191 @@
+import io
+import tempfile
+import threading
+import time
+import unittest
+
+import tg
+from bridge import config, lock, paths, state
+from bridge.telegram_api import TelegramError
+from tests.tg.fakes import FakeApi, temp_data_dir
+
+TOKEN = "123:SECRETTOKEN"
+
+
+def upd(uid, text, user=42, chat=4242, ctype="private"):
+    return {"update_id": uid, "message": {"text": text, "chat": {"id": chat, "type": ctype},
+                                          "from": {"id": user}}}
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        cm = temp_data_dir()
+        self.data = cm.__enter__()
+        self.addCleanup(cm.__exit__, None, None, None)
+        self.cwd = tempfile.mkdtemp(prefix="ct-proj-")
+        self.root = paths.project_root(self.cwd)
+        self.out = io.StringIO()
+        self.api = None
+        self.code = "654321"
+        orig = tg.secrets.randbelow
+        tg.secrets.randbelow = lambda n: int(self.code)
+        self.addCleanup(setattr, tg.secrets, "randbelow", orig)
+
+    def run_main(self, argv, api=None, secrets_=(TOKEN,), wait=1):
+        api = api or FakeApi({"getMe": [{"username": "my_bot"}]})
+        self.api = api
+        it = iter(secrets_)
+        return tg.main(argv, api_factory=lambda t: api, read_secret=lambda p: next(it),
+                       wait_seconds=wait, cwd=self.cwd, out=self.out)
+
+    def text(self):
+        return self.out.getvalue()
+
+
+class AddTests(Base):
+    def test_add_never_takes_token_from_argv(self):
+        rc = self.run_main(["add", "123:abc"])
+        self.assertEqual(rc, 2)
+        self.assertIn("the token is asked for at a prompt", self.text())
+        self.assertNotIn("123:abc", self.text())
+        self.assertEqual(self.api.calls, [])
+
+    def test_add_writes_config_only_after_pairing(self):
+        api = FakeApi({"getMe": [{"username": "my_bot"}],
+                       "getUpdates": [[upd(10, "000000"), upd(11, self.code)]]})
+        rc = self.run_main(["add"], api)
+        self.assertEqual(rc, 0)
+        cfg = config.load()
+        self.assertEqual(cfg.allowed_user_id, 42)
+        p = cfg.projects[self.root]
+        self.assertEqual((p.chat_id, p.bot_token), (4242, TOKEN))
+        self.assertIn("Send this code to @my_bot in Telegram: " + self.code, self.text())
+        self.assertNotIn(TOKEN, self.text())
+        methods = [c[0] for c in api.calls]
+        self.assertIn("deleteWebhook", methods)
+        self.assertIn("setMySettings", methods)
+        sent = [c for c in api.calls if c[0] == "sendMessage"]
+        self.assertTrue(sent[-1][1]["text"].startswith("✅ Paired with"))
+        self.assertEqual(state.ProjectState(paths.project_id(self.root)).get_offset(), 12)
+
+    def test_add_timeout_saves_nothing(self):
+        api = FakeApi({"getMe": [{"username": "my_bot"}],
+                       "getUpdates": [[upd(1, "000000")]]})
+        rc = self.run_main(["add"], api)
+        self.assertEqual(rc, 1)
+        self.assertIn("No code received; nothing was saved.", self.text())
+        self.assertFalse((self.data / "projects.json").exists())
+
+    def test_add_rejects_other_user_after_first_pairing(self):
+        config.save(config.Config(7, {}))
+        api = FakeApi({"getMe": [{"username": "my_bot"}],
+                       "getUpdates": [[upd(1, self.code, user=42)]]})
+        rc = self.run_main(["add"], api)
+        self.assertEqual(rc, 1)
+        self.assertNotIn(self.root, config.load().projects)
+        replies = [c for c in api.calls if c[0] == "sendMessage"]
+        self.assertEqual(replies[0][1]["text"], "This bot is paired to another user.")
+
+    def test_add_ignores_group_chat(self):
+        api = FakeApi({"getMe": [{"username": "my_bot"}],
+                       "getUpdates": [[upd(1, self.code, ctype="group")]]})
+        self.assertEqual(self.run_main(["add"], api), 1)
+
+    def test_bad_token(self):
+        api = FakeApi({"getMe": [TelegramError("nope", 401)]})
+        rc = self.run_main(["add"], api)
+        self.assertEqual(rc, 1)
+        self.assertIn("Telegram rejected the token", self.text())
+        self.assertNotIn(TOKEN, self.text())
+
+    def test_topics_failure_is_a_note_not_an_error(self):
+        api = FakeApi({"getMe": [{"username": "b"}], "setMySettings": [TelegramError("bad", 400)],
+                       "getUpdates": [[upd(1, self.code)]]})
+        self.assertEqual(self.run_main(["add"], api), 0)
+        self.assertIn("Could not enable topics automatically", self.text())
+
+    def test_replace_prompt(self):
+        config.save(config.Config(42, {self.root: config.Project(self.root, "x", "9:OLD", 1)}))
+        rc = self.run_main(["add"], secrets_=(TOKEN, "no"))
+        self.assertEqual(rc, 1)
+        self.assertEqual(config.load().projects[self.root].bot_token, "9:OLD")
+        api = FakeApi({"getMe": [{"username": "b"}], "getUpdates": [[upd(1, self.code)]]})
+        rc = self.run_main(["add"], api, secrets_=(TOKEN, "yes"))
+        self.assertEqual(rc, 0)
+        self.assertEqual(config.load().projects[self.root].bot_token, TOKEN)
+
+
+class PairLeaderTests(Base):
+    def _held(self):
+        pid = paths.project_id(self.root)
+        st = state.ProjectState(pid)
+        holder = lock.PollLock(paths.state_dir(pid))
+        self.assertTrue(holder.try_acquire())
+        self.addCleanup(holder.release)
+        return st
+
+    def test_pair_via_leader_result(self):
+        st = self._held()
+
+        def leader():
+            for _ in range(100):
+                p = st.pairing()
+                if p and p.get("code") == "111111":
+                    p["result"] = {"user_id": 5, "chat_id": 6}
+                    st.set_pairing(p)
+                    return
+                time.sleep(0.05)
+        t = threading.Thread(target=leader)
+        t.start()
+        proj = config.Project(self.root, "n", TOKEN, None)
+        res = tg.pair(proj, FakeApi(), st, "111111", 10)
+        t.join()
+        self.assertEqual(res, (5, 6))
+        self.assertIsNone(st.pairing())
+
+    def test_pair_via_leader_timeout_clears(self):
+        st = self._held()
+        proj = config.Project(self.root, "n", TOKEN, None)
+        self.assertIsNone(tg.pair(proj, FakeApi(), st, "111111", 1.2))
+        self.assertIsNone(st.pairing())
+
+
+class OtherCommands(Base):
+    def test_list_without_config_is_friendly(self):
+        self.assertEqual(self.run_main(["list"]), 0)
+        self.assertIn("No projects linked yet", self.text())
+
+    def test_list_hides_token(self):
+        config.save(config.Config(42, {self.root: config.Project(self.root, "proj", TOKEN, None)}))
+        self.assertEqual(self.run_main(["list"]), 0)
+        self.assertIn("proj", self.text())
+        self.assertIn("chat:-", self.text())
+        self.assertNotIn(TOKEN, self.text())
+
+    def test_remove(self):
+        config.save(config.Config(42, {self.root: config.Project(self.root, "proj", TOKEN, 1)}))
+        api = FakeApi()
+        self.assertEqual(self.run_main(["remove"], api), 0)
+        self.assertEqual(config.load().projects, {})
+        self.assertIn(("deleteWebhook", {"drop_pending_updates": True}), api.calls)
+        self.assertIn("/setname", self.text())
+
+    def test_remove_unlinked(self):
+        self.assertEqual(self.run_main(["remove"]), 1)
+
+    def test_test_command(self):
+        config.save(config.Config(42, {self.root: config.Project(self.root, "proj", TOKEN, 99)}))
+        api = FakeApi()
+        self.assertEqual(self.run_main(["test"], api), 0)
+        self.assertEqual(api.calls[0][1]["chat_id"], 99)
+        self.assertEqual(api.calls[0][1]["text"], "\U0001F514 Test message from claude-tools")
+        api = FakeApi(fail_with=TelegramError("x", 400))
+        self.assertEqual(self.run_main(["test"], api), 1)
+
+    def test_usage(self):
+        self.assertEqual(self.run_main([]), 2)
+        self.assertEqual(self.run_main(["bogus"]), 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

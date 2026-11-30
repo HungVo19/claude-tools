@@ -1,0 +1,247 @@
+"""tg: link a project folder to a Telegram bot (add, list, remove, test).
+
+Run it inside the project folder. The bot token is asked for at a prompt and is
+never taken from argv or printed.
+"""
+import getpass
+import os
+import secrets
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from bridge import config, lock, paths, state  # noqa: E402
+from bridge.telegram_api import Api, TelegramError  # noqa: E402
+
+USAGE = """usage: tg <command>
+
+  add      link this project to a Telegram bot (the token is asked for at a prompt)
+  list     show linked projects
+  remove   unlink this project
+  test     send a test message to this project's chat
+"""
+
+TOPICS_NOTE = ("Could not enable topics automatically; enable 'Topics' for the bot in "
+               "@BotFather (Bot Settings) or replies will be used instead")
+
+
+def _msg(err):
+    return getattr(err, "description", None) or str(err)
+
+
+def _match(update, code, allowed_user_id):
+    """Returns (user_id, chat_id, reject) for a message carrying the code."""
+    msg = update.get("message")
+    if not isinstance(msg, dict):
+        return None
+    text = msg.get("text")
+    chat = msg.get("chat") if isinstance(msg.get("chat"), dict) else {}
+    sender = msg.get("from") if isinstance(msg.get("from"), dict) else {}
+    if not isinstance(text, str) or text.strip() != code:
+        return None
+    if chat.get("type") != "private" or not isinstance(sender.get("id"), int) \
+            or not isinstance(chat.get("id"), int):
+        return None
+    reject = allowed_user_id is not None and sender["id"] != allowed_user_id
+    return sender["id"], chat["id"], reject
+
+
+def _pair_direct(api, st, code, deadline, allowed_user_id, clock):
+    while True:
+        remaining = deadline - clock()
+        if remaining <= 0:
+            return None
+        started = clock()
+        try:
+            updates = api.call("getUpdates", offset=st.get_offset(),
+                               timeout=max(0, min(10, int(remaining))),
+                               allowed_updates=["message"])
+        except TelegramError:
+            time.sleep(min(1.0, max(0.0, deadline - clock())))
+            continue
+        found = None
+        for u in updates if isinstance(updates, list) else []:
+            if not isinstance(u, dict) or not isinstance(u.get("update_id"), int):
+                continue
+            st.set_offset(u["update_id"] + 1)
+            m = _match(u, code, allowed_user_id)
+            if m is None:
+                continue
+            if m[2]:
+                try:
+                    api.call("sendMessage", chat_id=m[1],
+                             text="This bot is paired to another user.")
+                except TelegramError:
+                    pass
+            elif found is None:
+                found = (m[0], m[1])
+        if found:
+            return found
+        if not updates and clock() - started < 0.5:  # fake or instant server: don't spin
+            time.sleep(0.05)
+
+
+def _pair_via_leader(st, code, wait_seconds, allowed_user_id):
+    deadline = time.time() + wait_seconds
+    st.set_pairing({"code": code, "expires": deadline,
+                    "allowed_user_id": allowed_user_id, "result": None})
+    try:
+        while True:
+            p = st.pairing()
+            r = p.get("result") if isinstance(p, dict) else None
+            if isinstance(r, dict) and isinstance(r.get("user_id"), int) \
+                    and isinstance(r.get("chat_id"), int):
+                return r["user_id"], r["chat_id"]
+            if time.time() >= deadline:
+                return None
+            time.sleep(min(1.0, max(0.0, deadline - time.time())))
+    finally:
+        st.set_pairing(None)
+
+
+def pair(project, api, st, code, wait_seconds, allowed_user_id=None, clock=time.monotonic):
+    """Wait for `code` to arrive from a private chat. Returns (user_id, chat_id) or None."""
+    pl = lock.PollLock(paths.state_dir(paths.project_id(project.root)))
+    if pl.try_acquire():
+        try:
+            return _pair_direct(api, st, code, clock() + wait_seconds, allowed_user_id, clock)
+        finally:
+            pl.release()
+    return _pair_via_leader(st, code, wait_seconds, allowed_user_id)
+
+
+def _same(a, b):
+    return os.path.normcase(a) == os.path.normcase(b)
+
+
+def cmd_add(argv, api_factory, read_secret, wait_seconds, cwd, out):
+    if argv:
+        print(USAGE.rstrip(), file=out)
+        print("\n'tg add' takes no arguments: the token is asked for at a prompt.", file=out)
+        return 2
+    root = paths.project_root(cwd)
+    name = os.path.basename(root.rstrip("/\\")) or root
+    token = (read_secret("Bot token (from @BotFather): ") or "").strip()
+    if not token:
+        print("No token given.", file=out)
+        return 1
+    cfg = config.load()
+    existing = next((p for k, p in cfg.projects.items() if _same(k, root)), None)
+    if existing is not None and existing.bot_token != token:
+        if (read_secret("Project already linked. Type 'yes' to replace: ") or "").strip() != "yes":
+            print("Aborted; nothing was changed.", file=out)
+            return 1
+    api = api_factory(token)
+    try:
+        me = api.call("getMe")
+    except TelegramError:
+        print("Telegram rejected the token. Check it in @BotFather and try again.", file=out)
+        return 1
+    username = me.get("username") if isinstance(me, dict) else None
+    try:
+        api.call("deleteWebhook", drop_pending_updates=False)
+    except TelegramError as e:
+        print("Could not clear the bot's webhook: %s" % _msg(e), file=out)
+        return 1
+    try:
+        api.call("setMySettings", has_topics_enabled=True)
+    except TelegramError:
+        print(TOPICS_NOTE, file=out)
+
+    code = "%06d" % secrets.randbelow(10 ** 6)
+    print("Send this code to @%s in Telegram: %s" % (username or "your_bot", code), file=out)
+    print("Waiting up to %d s..." % wait_seconds, file=out)
+    project = config.Project(root, name, token, None)
+    st = state.ProjectState(paths.project_id(root))
+    res = pair(project, api, st, code, wait_seconds, cfg.allowed_user_id)
+    if res is None:
+        print("No code received; nothing was saved.", file=out)
+        return 1
+    user_id, chat_id = res
+    try:
+        api.call("sendMessage", chat_id=chat_id, text="✅ Paired with %s." % name)
+    except TelegramError:
+        pass
+    if cfg.allowed_user_id is None:
+        cfg.allowed_user_id = user_id
+    project.chat_id = chat_id
+    for k in [k for k in cfg.projects if _same(k, root)]:
+        del cfg.projects[k]
+    cfg.projects[root] = project
+    config.save(cfg)
+    print("Paired with %s." % name, file=out)
+    return 0
+
+
+def cmd_list(out):
+    cfg = config.load()
+    if not cfg.projects:
+        print("No projects linked yet. Run 'tg add' inside a project folder.", file=out)
+        return 0
+    for p in cfg.projects.values():
+        print("%s  %s  chat:%s" % (p.name, p.root, p.chat_id if p.chat_id is not None else "-"),
+              file=out)
+    return 0
+
+
+def cmd_remove(api_factory, cwd, out):
+    p = config.find_project(cwd)
+    if p is None:
+        print("This folder is not linked to a bot.", file=out)
+        return 1
+    try:
+        api_factory(p.bot_token).call("deleteWebhook", drop_pending_updates=True)
+    except Exception:
+        pass
+    cfg = config.load()
+    for k in [k for k in cfg.projects if _same(k, p.root)]:
+        del cfg.projects[k]
+    config.save(cfg)
+    print("Removed %s." % p.name, file=out)
+    print("Bot kept for reuse; rename it in @BotFather with /setname if you recycle it.", file=out)
+    return 0
+
+
+def cmd_test(api_factory, cwd, out):
+    p = config.find_project(cwd)
+    if p is None or p.chat_id is None:
+        print("This folder is not linked to a bot. Run 'tg add'.", file=out)
+        return 1
+    try:
+        api_factory(p.bot_token).call("sendMessage", chat_id=p.chat_id,
+                                      text="\U0001F514 Test message from claude-tools")
+    except TelegramError as e:
+        print("Test failed: %s" % _msg(e), file=out)
+        return 1
+    print("Test message sent.", file=out)
+    return 0
+
+
+def main(argv, api_factory=Api, read_secret=getpass.getpass, wait_seconds=300,
+         cwd=None, out=sys.stdout):
+    cwd = cwd or os.getcwd()
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print(USAGE.rstrip(), file=out)
+        return 2 if not argv else 0
+    cmd, rest = argv[0], argv[1:]
+    if cmd == "add":
+        return cmd_add(rest, api_factory, read_secret, wait_seconds, cwd, out)
+    if rest and cmd in ("list", "remove", "test"):
+        print(USAGE.rstrip(), file=out)
+        return 2
+    if cmd == "list":
+        return cmd_list(out)
+    if cmd == "remove":
+        return cmd_remove(api_factory, cwd, out)
+    if cmd == "test":
+        return cmd_test(api_factory, cwd, out)
+    print(USAGE.rstrip(), file=out)
+    return 2
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except KeyboardInterrupt:
+        sys.exit(1)
