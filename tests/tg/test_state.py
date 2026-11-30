@@ -167,6 +167,23 @@ class StateTests(unittest.TestCase):
             self.assertIsNone(s.get_card(cid))
             self.assertFalse((s.dir / "closed" / cid).exists())
 
+    def test_prune_jobs_and_pending_after_an_hour(self):
+        with temp_data_dir():
+            s = state.ProjectState("p")
+            old_job = s.write_job({"a": 1})
+            new_job = s.write_job({"b": 2})
+            pend = s.dir / "pending"
+            pend.mkdir()
+            old_p, new_p = pend / "x.txt", pend / "y.txt"
+            old_p.write_text("x")
+            new_p.write_text("y")
+            hour_ago = time.time() - 3700
+            for p in (old_job, old_p):
+                os.utime(p, (hour_ago, hour_ago))
+            s.prune(time.time())
+            self.assertEqual([old_job.exists(), new_job.exists()], [False, True])
+            self.assertEqual([old_p.exists(), new_p.exists()], [False, True])
+
     def test_missing_dirs_never_raise(self):
         with temp_data_dir():
             s = state.ProjectState("nope")

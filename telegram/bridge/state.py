@@ -10,6 +10,7 @@ import time
 
 from . import fsutil, paths, proc
 
+HOUR = 3600
 DAY = 86400
 WEEK = 7 * DAY
 RECORDS = ("replies", "partial", "refs", "msgmap")  # small keyed records kept by the router
@@ -364,6 +365,7 @@ class ProjectState:
                 _unlink(p)
         ages = [(sub, cutoff) for sub in ("seen", "orphan", "closed", "replies", "partial", "refs")]
         ages.append(("msgmap", now - WEEK))
+        ages += [("jobs", now - HOUR), ("pending", now - HOUR)]  # launch requests and their prompts
         for sub, limit in ages:
             try:
                 entries = list((self.dir / sub).iterdir())

@@ -42,6 +42,56 @@ class HookTests(unittest.TestCase):
             self.assertEqual(sess["claude_pid"], 4242)
             self.assertEqual(api.calls, [])
 
+    def pending(self, st, text="hello from phone"):
+        f = paths.data_dir() / st.dir.name / "pending" / "job1.txt"
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(text, encoding="utf-8")
+        return f
+
+    def inbox(self, st, sid):
+        d = st.dir / "inbox" / sid
+        return [p.read_text(encoding="utf-8") for p in sorted(d.glob("*.txt"))] if d.exists() else []
+
+    def test_pending_prompt_delivered_once_on_startup(self):
+        with temp_data_dir():
+            st = setup_project()
+            f = self.pending(st, 'x"&calc&" %PATH%')
+            env = {"CLAUDE_CONFIG_DIR": os.getcwd(), "CT_PENDING_PROMPT_FILE": str(f)}
+            p = make_payload("SessionStart", source="startup")
+            run(p, env=env)
+            self.assertEqual(self.inbox(st, p["session_id"]), ['x"&calc&" %PATH%'])
+            self.assertFalse(f.exists())
+            self.assertIsNotNone(st.get_session(p["session_id"]))
+            run(p, env=env)  # a second startup (same env) finds nothing to deliver
+            self.assertEqual(len(self.inbox(st, p["session_id"])), 1)
+            name = next((st.dir / "inbox" / p["session_id"]).glob("*.txt")).stem
+            self.assertGreaterEqual(int(name), 9_000_000_000_000)
+
+    def test_pending_prompt_ignored_unless_startup(self):
+        with temp_data_dir():
+            st = setup_project()
+            f = self.pending(st)
+            env = {"CLAUDE_CONFIG_DIR": os.getcwd(), "CT_PENDING_PROMPT_FILE": str(f)}
+            for source in ("resume", "clear", "compact"):
+                p = make_payload("SessionStart", source=source)
+                run(p, env=env)
+                self.assertEqual(self.inbox(st, p["session_id"]), [])
+            self.assertTrue(f.exists())
+
+    def test_pending_prompt_outside_data_dir_ignored(self):
+        import tempfile
+        with temp_data_dir():
+            st = setup_project()
+            outside = tempfile.mkdtemp(prefix="ct-out-")
+            f = os.path.join(outside, "secret.txt")
+            with open(f, "w", encoding="utf-8") as fh:
+                fh.write("not yours")
+            for path in (f, str(paths.data_dir() / ".." / os.path.basename(outside) / "secret.txt")):
+                p = make_payload("SessionStart", source="startup")
+                run(p, env={"CLAUDE_CONFIG_DIR": os.getcwd(), "CT_PENDING_PROMPT_FILE": path})
+                self.assertEqual(self.inbox(st, p["session_id"]), [])
+            self.assertTrue(os.path.exists(f))
+
     def test_secret_stable_on_compact_new_on_clear(self):
         with temp_data_dir():
             st = setup_project()

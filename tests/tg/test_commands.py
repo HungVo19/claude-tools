@@ -14,6 +14,7 @@ from tests.tg.test_router import add_session, answers, cb, msg, sent, setup
 HOME_CLAUDE = Path.home() / ".claude"
 BREAKAWAY = 0x01000000
 FLAGS = 0x00000008 | BREAKAWAY | 0x00000200  # DETACHED_PROCESS | BREAKAWAY | NEW_PROCESS_GROUP
+CONSOLE_FLAGS = 0x00000010 | 0x00000200 | BREAKAWAY  # CREATE_NEW_CONSOLE | NEW_PROCESS_GROUP | BREAKAWAY
 
 
 def jobs(st):
@@ -52,6 +53,7 @@ class NewTests(unittest.TestCase):
         [job] = jobs(self.st)
         self.assertEqual(job["mode"], "new")
         self.assertEqual(job["project_dir"], self.project.root)
+        self.assertEqual(job["project_id"], self.st.dir.name)
         self.assertIsNone(job["config_dir"])
         self.assertEqual(job["prompt"], "say hi")
         self.assertIsNone(job["session_id"])
@@ -86,8 +88,34 @@ class NewTests(unittest.TestCase):
         ref = rows[0][0]["callback_data"].split(":")[0]
         self.assertEqual([r[0]["callback_data"] for r in rows], [ref + ":n0", ref + ":n1"])
         rec = self.st.get_record("refs", ref)
+        created = rec.pop("created")
+        self.assertLess(abs(created - time.time()), 60)
         self.assertEqual(rec, {"type": "new", "prompt": "say hi",
                                "dirs": [self.other, str(HOME_CLAUDE)]})
+
+    def picker(self, *extra):
+        acc = _Accounts(self, self.other, *extra)
+        self.route(msg(1, "/new say hi"))
+        return acc, sent(self.api)[-1]["reply_markup"]["inline_keyboard"][0][0]["callback_data"][:12]
+
+    def test_picker_expires_after_ten_minutes(self):
+        acc, ref = self.picker()
+        rec = self.st.get_record("refs", ref)
+        rec["created"] = time.time() - 601
+        self.st.put_record("refs", ref, rec)
+        self.route(cb(2, ref + ":n0"))
+        acc.tab.assert_not_called()
+        self.assertEqual(jobs(self.st), [])
+        self.assertEqual(answers(self.api)[-1], "Expired — send /new again")
+        self.assertIsNone(self.st.get_record("refs", ref))
+
+    def test_picker_refuses_account_no_longer_present(self):
+        acc, ref = self.picker()
+        acc.dirs.remove(Path(self.other))  # same list object account_dirs() returns
+        self.route(cb(2, ref + ":n1"))  # n1 is the other account (none used yet: ~/.claude first)
+        acc.tab.assert_not_called()
+        self.assertEqual(jobs(self.st), [])
+        self.assertIn("no longer", answers(self.api)[-1])
 
     def test_account_buttons_order(self):
         _Accounts(self, self.other, "D:/acct3")
@@ -228,12 +256,20 @@ class OpenTabTests(unittest.TestCase):
             with self.assertRaises(OSError):
                 commands.open_tab(self.job, self.project, launcher=self.launcher(fail=2))
 
-    def test_no_wt_falls_back_to_cmd_start(self):
+    def test_no_wt_opens_new_console_without_cmd(self):
         with mock.patch("shutil.which", return_value=None):
             commands.open_tab(self.job, self.project, launcher=self.launcher())
         [(args, kw)] = self.calls
-        self.assertEqual(args, ["cmd.exe", "/c", "start", ""] + self.tail())
-        self.assertEqual(kw["creationflags"], FLAGS)
+        self.assertEqual(args, self.tail())
+        self.assertEqual(kw["creationflags"], CONSOLE_FLAGS)
+        for k in ("stdin", "stdout", "stderr", "shell"):
+            self.assertNotIn(k, kw)  # the new console's own handles, never ours
+
+    def test_no_wt_breakaway_oserror_retried_without_it(self):
+        with mock.patch("shutil.which", return_value=None):
+            commands.open_tab(self.job, self.project, launcher=self.launcher(fail=1))
+        self.assertEqual([kw["creationflags"] for _, kw in self.calls],
+                         [CONSOLE_FLAGS, CONSOLE_FLAGS & ~BREAKAWAY])
 
     def test_default_launcher_is_popen_never_real(self):
         with mock.patch("subprocess.Popen") as popen, \

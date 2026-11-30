@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest import mock
 
 import launch
+from tests.tg.fakes import temp_data_dir
 
 HOME_CLAUDE = str(Path.home() / ".claude")
 TRICKY = 'a & b "c" ; %PATH%'
@@ -71,7 +72,9 @@ class MainTests(unittest.TestCase):
         self.tmp = tempfile.mkdtemp(prefix="ct-launch-")
         self.pause = mock.patch.object(launch, "_pause").start()
         mock.patch("sys.stdout", new_callable=io.StringIO).start()
+        self.sig = mock.patch("signal.signal").start()  # never change the test process's handler
         self.addCleanup(mock.patch.stopall)
+        self.data = self.enterContext(temp_data_dir())
 
     def tearDown(self):
         os.chdir(self.cwd)
@@ -126,6 +129,57 @@ class MainTests(unittest.TestCase):
             self.assertNotEqual(launch.main([]), 0)
             self.assertNotEqual(launch.main(["--run", str(Path(self.tmp) / "none.json")]), 0)
         call.assert_not_called()
+
+    def test_sigint_ignored_before_claude_runs(self):
+        import signal
+        job = write_job(self.tmp)
+        order = []
+        self.sig.side_effect = lambda *a: order.append(("signal",) + a)
+        with mock.patch("subprocess.call", side_effect=lambda *a, **k: order.append("call") or 0):
+            launch.main(["--run", str(job)])
+        self.assertEqual(order, [("signal", signal.SIGINT, signal.SIG_IGN), "call"])
+
+    def run_with_claude(self, exe, **over):
+        over.setdefault("project_id", "0123456789ab")
+        job = write_job(self.tmp, prompt=TRICKY, **over)
+        with mock.patch("shutil.which", return_value=exe), \
+                mock.patch("subprocess.call", return_value=0) as call, \
+                mock.patch.dict(os.environ, {"CT_PENDING_PROMPT_FILE": "C:/stray.txt"}):
+            self.assertEqual(launch.main(["--run", str(job)]), 0)
+        return call.call_args
+
+    def test_batch_claude_gets_prompt_through_pending_file(self):
+        args, kwargs = self.run_with_claude("C:/npm/claude.CMD")
+        self.assertEqual(args[0], ["C:/npm/claude.CMD"])
+        pending = Path(kwargs["env"]["CT_PENDING_PROMPT_FILE"])
+        self.assertEqual(pending.read_text(encoding="utf-8"), TRICKY)
+        self.assertEqual(pending.parent, self.data / "0123456789ab" / "pending")
+        self.assertEqual(pending.stem, "job")
+
+    def test_bat_claude_too(self):
+        args, kwargs = self.run_with_claude("C:/x/claude.bat")
+        self.assertEqual(args[0], ["C:/x/claude.bat"])
+        self.assertIn("CT_PENDING_PROMPT_FILE", kwargs["env"])
+
+    def test_exe_claude_gets_prompt_as_argument(self):
+        args, kwargs = self.run_with_claude("C:/bin/claude.exe")
+        self.assertEqual(args[0], ["C:/bin/claude.exe", TRICKY])
+        self.assertNotIn("CT_PENDING_PROMPT_FILE", kwargs["env"])  # a stray inherited one is dropped
+        self.assertFalse((self.data / "0123456789ab" / "pending").exists())
+
+    def test_batch_claude_without_prompt_writes_nothing(self):
+        job = write_job(self.tmp, prompt="", project_id="0123456789ab")
+        with mock.patch("shutil.which", return_value="C:/npm/claude.cmd"), \
+                mock.patch("subprocess.call", return_value=0) as call:
+            launch.main(["--run", str(job)])
+        self.assertEqual(call.call_args[0][0], ["C:/npm/claude.cmd"])
+        self.assertNotIn("CT_PENDING_PROMPT_FILE", call.call_args[1]["env"])
+
+    def test_batch_claude_computes_project_id_when_missing(self):
+        from bridge import paths
+        args, kwargs = self.run_with_claude("C:/npm/claude.cmd", project_id=None)
+        want = paths.project_id(paths.project_root(self.tmp))
+        self.assertEqual(Path(kwargs["env"]["CT_PENDING_PROMPT_FILE"]).parent.parent.name, want)
 
 
 if __name__ == "__main__":

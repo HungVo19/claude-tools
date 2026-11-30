@@ -4,17 +4,26 @@ The bot opens a tab running `launch.py --run <job file>`. The tab inherits the
 caller's environment (spike S7: CLAUDE_CONFIG_DIR, CLAUDECODE=1), so this
 script cleans it and sets the chosen account before starting claude. The
 prompt arrives through the job file only and goes to claude as one list
-argument: no shell ever parses it.
+argument: no shell ever parses it. When claude is a .cmd/.bat shim (npm),
+Windows would run it through cmd.exe, which parses arguments; then the prompt
+goes into a pending file instead, named by CT_PENDING_PROMPT_FILE, and the
+SessionStart hook delivers it through the inbox.
 """
 import json
 import os
+import re
 import shutil
+import signal
 import subprocess
 import sys
 import time
 from pathlib import Path
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
 MAX_AGE = 600  # a job older than 10 minutes never starts a session
+PENDING_ENV = "CT_PENDING_PROMPT_FILE"
+_PROJECT_ID = re.compile(r"[0-9a-f]{12}")
 
 
 def _same_dir(a, b):
@@ -25,12 +34,14 @@ def _same_dir(a, b):
     return os.path.normcase(str(a)) == os.path.normcase(str(b))
 
 
-def clean_env(base, config_dir):
+def clean_env(base, config_dir, pending=None):
     env = {k: v for k, v in base.items()
-           if k.upper() not in ("CLAUDE_CONFIG_DIR", "CLAUDECODE")
+           if k.upper() not in ("CLAUDE_CONFIG_DIR", "CLAUDECODE", PENDING_ENV)
            and not k.upper().startswith("CLAUDE_CODE_")}
     if config_dir is not None and not _same_dir(config_dir, Path.home() / ".claude"):
         env["CLAUDE_CONFIG_DIR"] = str(config_dir)
+    if pending is not None:
+        env[PENDING_ENV] = str(pending)
     return env
 
 
@@ -48,6 +59,37 @@ def command_for(job):
             raise ValueError("bad session id")
         return [claude, "--resume", sid]
     raise ValueError("bad mode")
+
+
+def is_batch(exe):
+    return Path(exe).suffix.lower() in (".cmd", ".bat")
+
+
+def write_pending(job, name):
+    """Puts the prompt where the new session's SessionStart hook will find it
+    (under the data dir, which is user-only). Returns the path."""
+    from bridge import fsutil, paths
+    pid = job.get("project_id")
+    if not (isinstance(pid, str) and _PROJECT_ID.fullmatch(pid)):
+        pid = paths.project_id(paths.project_root(job["project_dir"]))
+    p = paths.state_dir(pid) / "pending" / (name + ".txt")
+    try:
+        p.unlink()
+    except OSError:
+        pass
+    if not fsutil.create_exclusive(p, job["prompt"].encode("utf-8")):
+        raise OSError("can't write the prompt file")
+    return p
+
+
+def prepare(job, name):
+    """(argv, env) for the job. Never puts the prompt on a batch file's command line."""
+    cmd = command_for(job)
+    pending = None
+    if len(cmd) == 2 and job.get("mode") == "new" and is_batch(cmd[0]):
+        pending = write_pending(job, name)
+        cmd = cmd[:1]
+    return cmd, clean_env(os.environ, job.get("config_dir"), pending)
 
 
 def _pause():
@@ -88,11 +130,14 @@ def main(argv):
             or not -60 <= time.time() - created <= MAX_AGE:
         return _fail("This launch request has expired. Send /new again.")
     try:
-        cmd = command_for(job)
         os.chdir(job["project_dir"])
-        env = clean_env(os.environ, job.get("config_dir"))
+        cmd, env = prepare(job, Path(argv[1]).stem)
     except (KeyError, TypeError, ValueError, OSError) as e:
         return _fail("Can't start Claude: %s" % e)
+    try:
+        signal.signal(signal.SIGINT, signal.SIG_IGN)  # Ctrl+C is for claude, not this wrapper
+    except (ValueError, OSError):
+        pass
     try:
         rc = subprocess.call(cmd, env=env)
     except OSError as e:

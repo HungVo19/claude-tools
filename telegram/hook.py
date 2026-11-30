@@ -180,12 +180,47 @@ def _write_session(st, p, sid, env, proc_info, source, cur_id):
     return session
 
 
+PENDING_ENV = "CT_PENDING_PROMPT_FILE"
+PENDING_ID_BASE = 9_000_000_000_000  # above any Telegram update id
+PENDING_MAX = 64 * 1024
+
+
+def _pending_prompt(st, sid, env):
+    """A /new prompt launch.py parked in a file (claude was a .cmd shim, whose
+    command line cmd.exe would parse). Read once, from inside the data dir only."""
+    raw = env.get(PENDING_ENV)
+    if not raw:
+        return
+    try:
+        f = Path(raw).resolve()
+        f.relative_to(paths.data_dir().resolve())
+    except (OSError, ValueError, RuntimeError):
+        return
+    try:
+        with open(f, "rb") as fh:
+            data = fh.read(PENDING_MAX)
+    except OSError:
+        return
+    try:
+        f.unlink()
+    except OSError:
+        return  # can't remove it: don't risk delivering it twice
+    text = data.decode("utf-8", errors="replace")
+    if text.strip():
+        st.deliver(sid, PENDING_ID_BASE + int(time.time()), text)
+
+
 def _session_start(st, p, sid, env, proc_info, cur_id):
     source = p.get("source")
     s = _write_session(st, p, sid, env, proc_info, source, cur_id)
     if not s.get("secret"):
         s["secret"] = secrets.token_hex(8)
         st.put_session(s)
+    if source == "startup":
+        try:
+            _pending_prompt(st, sid, env)
+        except Exception:
+            pass
     return json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart",
                                               "additionalContext": CONTEXT % s["secret"]}})
 

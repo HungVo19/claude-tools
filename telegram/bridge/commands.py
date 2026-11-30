@@ -17,7 +17,9 @@ from . import accounts, cards, router
 
 LAUNCH = Path(__file__).resolve().parents[1] / "launch.py"
 PROMPT_MAX = 4000
+PICKER_AGE = 600
 DETACHED_PROCESS = 0x00000008
+CREATE_NEW_CONSOLE = 0x00000010
 CREATE_NEW_PROCESS_GROUP = 0x00000200
 CREATE_BREAKAWAY_FROM_JOB = 0x01000000
 
@@ -99,7 +101,8 @@ def new_session(st, project, prompt, msg, api):
         router.reply(api, msg, start(st, project, choices[0][0], prompt))
         return
     ref = secrets.token_hex(6)
-    st.put_record("refs", ref, {"type": "new", "prompt": prompt, "dirs": [d for d, _ in choices]})
+    st.put_record("refs", ref, {"type": "new", "prompt": prompt, "dirs": [d for d, _ in choices],
+                                "created": time.time()})
     rows = [router.button(label, ref, "n%d" % i) for i, (_, label) in enumerate(choices)]
     router.reply(api, msg, "Start a new session in %s under which account?" % project.name,
                  {"inline_keyboard": rows})
@@ -113,13 +116,21 @@ def pick(st, project, key, ref, action):
     prompt = ref.get("prompt") if isinstance(ref.get("prompt"), str) else ""
     if not m or int(m.group(1)) >= len(dirs) or not isinstance(dirs[int(m.group(1))], str):
         return None
+    created = ref.get("created")
+    if isinstance(created, bool) or not isinstance(created, (int, float)) \
+            or not 0 <= time.time() - created <= PICKER_AGE:
+        st.del_record("refs", key)
+        return "Expired — send /new again"
+    chosen = dirs[int(m.group(1))]
+    if _key(chosen) not in [_key(d) for d in accounts.account_dirs()]:
+        return "That account is no longer on this PC — send /new again"
     st.del_record("refs", key)  # first tap wins: the picker can't start two tabs
-    return start(st, project, dirs[int(m.group(1))], prompt)
+    return start(st, project, chosen, prompt)
 
 
 def start(st, project, config_dir, prompt):
     """Writes the job and opens the tab. Returns the text to show the user."""
-    job = {"mode": "new", "project_dir": project.root,
+    job = {"mode": "new", "project_dir": project.root, "project_id": st.dir.name,
            "config_dir": None if _is_home(config_dir) else str(config_dir),
            "prompt": prompt[:PROMPT_MAX], "session_id": None, "created": time.time()}
     path = st.write_job(job)
@@ -147,10 +158,13 @@ def open_tab(job_path, project, launcher=None):
     if wt:
         args = [wt, "new-tab", "-d", _wt_arg(project.root), "--title", _wt_arg(project.name)] \
             + [_wt_arg(a) for a in tail]
-    else:
-        args = ["cmd.exe", "/c", "start", ""] + tail
-    flags = DETACHED_PROCESS | CREATE_BREAKAWAY_FROM_JOB | CREATE_NEW_PROCESS_GROUP
-    io = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
+        flags = DETACHED_PROCESS | CREATE_BREAKAWAY_FROM_JOB | CREATE_NEW_PROCESS_GROUP
+        # wt.exe never writes to them; keeps the monitor's stdout (Claude's input) clean
+        io = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
+    else:  # no Windows Terminal: launch.py in its own console window, no cmd.exe in between
+        args = tail
+        flags = CREATE_NEW_CONSOLE | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB
+        io = {}  # the new console's own handles
     try:
         launcher(args, creationflags=flags, **io)
     except OSError:
