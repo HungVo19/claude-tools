@@ -210,7 +210,7 @@ The shorter subagent deadline exists because a waiting hook delays a background 
 **Which session a monitor belongs to.** Claude Code passes no session id to a monitor ([manifest-reference](https://code.claude.com/docs/en/plugins/manifest-reference)). So the monitor:
 
 1. walks up its parent processes using `ctypes` and the Toolhelp snapshot. It doesn't match by process name, because `claude` may appear as `node.exe` or something else;
-2. compares each ancestor's process ID and start time with those recorded in `sessions/*.json`, in any project, and adopts the newest match;
+2. compares each ancestor's process ID and start time with those recorded in `sessions/*.json`, in any project, and adopts the nearest matching ancestor (ties broken by newest heartbeat);
 3. looks again every few seconds, so after `/clear` or `--resume` it switches to the new session id.
 
 **Polling.** Every monitor on the PC tries, every few seconds, to take the `poll.lock` of every configured project, with a non-blocking `msvcrt.locking` on byte 1. Whoever holds a bot's lock is that bot's **leader**. One monitor may lead several bots, using one thread per bot. Because the lock is mandatory on Windows, the holder's process ID goes in `leader.json`, never inside the locked byte range. The leader does the following for each bot:
@@ -356,3 +356,15 @@ Other commands:
 - Exact redaction regexes, the "show more" pagination mechanics, and the Telegram rate-limit handling (honour `retry_after`).
 - How the project hash is normalised: case and slashes on Windows.
 - Thread layout inside a monitor that leads several bots.
+
+## 9. Changes after spikes and review
+
+What the built bridge does differently from the design above, or settles where the design left a question open:
+
+- **Monitor delivery confirmed.** Spike S1 passed: a line the monitor prints starts a turn in an idle session, and the secret prefix is obeyed. Fallback C was not needed.
+- **Nearest-ancestor matching.** A monitor adopts the nearest ancestor that has a session (ties broken by newest heartbeat), not the newest match anywhere in its parent chain. The walk stops at the nearest ancestor that isn't a shell, terminal host or Python launcher, so a `claude` nested inside another session never takes the outer session. That ancestor's name isn't checked further, because an npm install runs claude as `node.exe`.
+- **Topics close and are deleted.** When a session ends, the leader posts "Session ended" in its topic and closes it; the topic is deleted 24 h later (`topic_delete_after_seconds`: 0 deletes it right after closing; a negative value or null keeps it). A resumed session reopens its topic. If reopening fails for lack of rights, or three times in a row, that event's message goes to General and the next event tries again.
+- **Noise rule and mute.** "Finished" is sent only after a turn of 60 s or more (`finished_min_seconds`), a turn that needed a card, or a turn started from Telegram. `/mute` and `/unmute` silence one session (in its topic) or the whole project (in General); cards always come through.
+- **Topic names.** A topic is named after the conversation (its custom title, else its AI title), plus the account when the project has seen several, and is renamed silently as the title changes.
+- **Pending-prompt route for `.cmd` claude.** When `claude` is an npm `.cmd` shim, cmd.exe would parse a `/new` prompt on its command line. `launch.py` then writes the prompt to `<data>/<project>/pending/<job>.txt` and the new session's `SessionStart` hook moves it to the inbox, so it arrives through the monitor once the session starts.
+- **Orphans offered to the next session.** Text sent while no session was open is offered, once, to the next session of the project that starts or resumes ("send to this session" or "discard").

@@ -38,6 +38,7 @@ python install.py --uninstall switch
 - It copies the tools to `~/.claude-tools/<tool>/`, so the cloned folder can be moved or deleted afterwards.
 - It updates `settings.json` in every Claude config dir it finds: `~/.claude`, `$CLAUDE_CONFIG_DIR` and `~/.claude-swap-backup/sessions/*`. That means the `Stop`/`Notification` hooks for notify and the `statusLine` entry for statusline. Before changing a file it saves a copy as `settings.json.bak`.
 - **notify** on Windows also registers a `claude-focus:` link under `HKCU\Software\Classes`, so clicking a notification focuses its session (`focus.pyw`, run with `pythonw`).
+- **telegram** adds its hooks (`SessionStart`, `Stop`, `PermissionRequest` and others) and a small Claude Code plugin (`tg-bridge`, its monitor) to each config dir, puts `tg` on your PATH, and keeps your bots and pairing in `~/.claude-tools/telegram-data/`. Uninstalling keeps that folder unless you add `--purge`. On Windows it needs Git Bash. Setup and security notes: [`telegram/README.md`](telegram/README.md).
 - **switch** goes on your PATH as `~/.claude-tools/bin/switch.cmd` on Windows and `~/.local/bin/switch` on macOS/Linux.
 
 It is safe to run again, for example to update after a `git pull`: entries get replaced, never duplicated.
