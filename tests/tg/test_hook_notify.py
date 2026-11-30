@@ -89,6 +89,26 @@ class HookTests(unittest.TestCase):
             self.assertIn("all done", api.calls[1][1]["text"])
             self.assertEqual(st.get_session(p["session_id"])["topic_id"], 31)
 
+    def test_stop_records_finished_message_for_replies(self):
+        with temp_data_dir():
+            st = setup_project()
+            p = make_payload("SessionStart", source="startup")
+            run(p)
+            api = FakeApi(responses={"createForumTopic": [{"message_thread_id": 31}],
+                                     "sendMessage": [{"message_id": 555}]})
+            run(make_payload("Stop", session_id=p["session_id"], last_assistant_message="ok"), api)
+            self.assertEqual(st.get_record("msgmap", "555"), {"session_id": p["session_id"]})
+
+    def test_nudge_is_not_recorded_as_finished(self):
+        with temp_data_dir():
+            st = setup_project()
+            p = make_payload("SessionStart", source="startup")
+            run(p)
+            api = FakeApi(responses={"createForumTopic": [{"message_thread_id": 31}],
+                                     "sendMessage": [{"message_id": 556}]})
+            run(make_payload("Notification", session_id=p["session_id"], message="hi"), api)
+            self.assertIsNone(st.get_record("msgmap", "556"))
+
     def test_stop_skipped_for_running_subagent_not_for_monitor(self):
         with temp_data_dir():
             setup_project()

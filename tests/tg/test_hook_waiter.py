@@ -1,9 +1,10 @@
 import json
 import os
 import unittest
+from unittest import mock
 
 import hook
-from bridge import config, decisions, paths, proc, state, waiter
+from bridge import config, decisions, lock, paths, proc, state, waiter
 from bridge.telegram_api import TelegramError
 from tests.tg.fakes import FakeApi, make_payload, temp_data_dir
 
@@ -387,9 +388,64 @@ class WaiterTests(unittest.TestCase):
                              Ticker(claim_on(st, 2, {"action": "a", "text": None})))
             self.assertNotEqual(out, "")
 
-    @unittest.skip("enabled in Task 11")
     def test_no_leader_hook_polls_itself(self):
-        pass
+        with temp_data_dir():
+            _, st, _ = setup()
+
+            class BotApi(FakeApi):
+                """A bot with no leader: the tap only arrives through the hook's own poll."""
+                def call(self, method, **params):
+                    self.calls.append((method, params))
+                    if method == "sendMessage":
+                        return {"message_id": 7}
+                    if method == "getUpdates":
+                        cards_ = st.open_cards("s1")
+                        if not cards_:
+                            return []
+                        return [{"update_id": 50, "callback_query": {
+                            "id": "q1", "from": {"id": 5}, "data": cards_[0]["card_id"] + ":a",
+                            "message": {"message_id": 7, "chat": {"id": 77, "type": "private"}}}}]
+                    return {}
+            api = BotApi()
+            with mock.patch.object(waiter, "MAIN_DEADLINE", 3):  # fail, don't hang, if unwired
+                out = hook.main(json.dumps(fixture("permission_bash.json")),
+                                {"CLAUDE_CONFIG_DIR": os.getcwd()},
+                                api_factory=lambda token: api, proc_info=ME)
+            self.assertNotEqual(out, "")
+            self.assertEqual(json.loads(out)["hookSpecificOutput"]["decision"],
+                             {"behavior": "allow"})
+            methods = [c[0] for c in api.calls]
+            self.assertIn("getUpdates", methods)
+            self.assertIn("answerCallbackQuery", methods)
+            gu = [p for m, p in api.calls if m == "getUpdates"][0]
+            self.assertEqual(gu["timeout"], 2)
+            self.assertEqual(st.get_offset(), 51)
+            other = lock.PollLock(st.dir)  # released once the hook is done
+            self.assertTrue(other.try_acquire())
+            other.release()
+
+    def test_hook_does_not_poll_while_a_leader_holds_the_lock(self):
+        with temp_data_dir():
+            _, st, _ = setup()
+            holder = lock.PollLock(st.dir)
+            self.assertTrue(holder.try_acquire())
+            try:
+                class TapApi(FakeApi):
+                    def call(self, method, **params):
+                        r = super().call(method, **params)
+                        if method == "sendMessage":
+                            for c in st.open_cards("s1"):
+                                st.write_claim(c["card_id"], {"action": "d", "text": None})
+                        return r
+                api = TapApi(responses={"sendMessage": [{"message_id": 7}]})
+                out = hook.main(json.dumps(fixture("permission_bash.json")),
+                                {"CLAUDE_CONFIG_DIR": os.getcwd()},
+                                api_factory=lambda token: api, proc_info=ME)
+                self.assertEqual(json.loads(out)["hookSpecificOutput"]["decision"]["behavior"],
+                                 "deny")
+                self.assertNotIn("getUpdates", [c[0] for c in api.calls])
+            finally:
+                holder.release()
 
 
 class WaitForAnswerTests(unittest.TestCase):

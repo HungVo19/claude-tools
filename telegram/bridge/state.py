@@ -11,6 +11,8 @@ import time
 from . import fsutil, paths, proc
 
 DAY = 86400
+WEEK = 7 * DAY
+RECORDS = ("replies", "partial", "refs", "msgmap")  # small keyed records kept by the router
 
 
 def _uname(update_id, ext):
@@ -81,6 +83,9 @@ class ProjectState:
         if _bad(sid):
             return
         _unlink(self.dir / "sessions" / (sid + ".json"))
+
+    def all_sessions(self):
+        return self._dicts("sessions")
 
     def live_sessions(self):
         return [s for s in self._dicts("sessions")
@@ -156,6 +161,15 @@ class ProjectState:
         fsutil.atomic_write_json(p, c)
         return True
 
+    def all_open_cards(self):
+        return [c for c in self._cards() if c.get("status") == "open"]
+
+    def card_by_message(self, chat_id, message_id):
+        for c in self._cards():
+            if c.get("message_id") == message_id and c.get("chat_id") == chat_id:
+                return c
+        return None
+
     def open_cards(self, session_id, main_only=False):
         return [c for c in self._cards()
                 if c.get("status") == "open" and c.get("session_id") == session_id
@@ -214,6 +228,13 @@ class ProjectState:
                 pass
         return n
 
+    def held_sessions(self):
+        try:
+            return sorted(p.name for p in (self.dir / "held").iterdir()
+                          if p.is_dir() and any(p.glob("*.txt")))
+        except OSError:
+            return []
+
     def release_held(self, sid):
         if _bad(sid):
             return 0
@@ -246,6 +267,9 @@ class ProjectState:
     def add_orphan(self, update_id, msg):
         return fsutil.create_exclusive(self.dir / "orphan" / _uname(update_id, ".json"),
                                        json.dumps(msg).encode("utf-8"))
+
+    def remove_orphan(self, update_id):
+        _unlink(self.dir / "orphan" / _uname(update_id, ".json"))
 
     def orphans(self):
         out = []
@@ -299,6 +323,32 @@ class ProjectState:
         else:
             fsutil.atomic_write_json(self.dir / "pairing.json", d)
 
+    # keyed records: replies/<prompt id>, partial/<card id>, refs/<ref>, msgmap/<message id>
+    def _record(self, kind, key):
+        key = str(key)
+        if kind not in RECORDS or _bad(key):
+            return None
+        return self.dir / kind / (key + ".json")
+
+    def put_record(self, kind, key, obj):
+        p = self._record(kind, key)
+        if p is None:
+            return False
+        fsutil.atomic_write_json(p, obj)
+        return True
+
+    def get_record(self, kind, key):
+        p = self._record(kind, key)
+        if p is None:
+            return None
+        d = fsutil.read_json(p)
+        return d if isinstance(d, dict) else None
+
+    def del_record(self, kind, key):
+        p = self._record(kind, key)
+        if p is not None:
+            _unlink(p)
+
     # maintenance (never touches taken/)
     def prune(self, now):
         cutoff = now - DAY
@@ -307,11 +357,13 @@ class ProjectState:
             p = self.dir / "cards" / (c["card_id"] + ".json")
             if c.get("status") == "closed" and _mtime(p) < cutoff:
                 _unlink(p)
-        for sub in ("seen", "orphan", "closed"):
+        ages = [(sub, cutoff) for sub in ("seen", "orphan", "closed", "replies", "partial", "refs")]
+        ages.append(("msgmap", now - WEEK))
+        for sub, limit in ages:
             try:
                 entries = list((self.dir / sub).iterdir())
             except OSError:
                 continue
             for p in entries:
-                if p.is_file() and _mtime(p) < cutoff:
+                if p.is_file() and _mtime(p) < limit:
                     _unlink(p)

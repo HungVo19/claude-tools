@@ -15,7 +15,7 @@ from pathlib import Path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 try:  # a broken or half-written install must still exit 0 silently
-    from bridge import accounts, cards, config, fsutil, paths, proc, state, waiter
+    from bridge import accounts, cards, config, fsutil, leader, lock, paths, proc, state, waiter
     from bridge.cards import input_hash
     from bridge.waiter import MAIN_DEADLINE, SUBAGENT_DEADLINE, wait_for_answer  # noqa: F401
     from bridge.telegram_api import Api, TelegramError
@@ -118,10 +118,19 @@ def _send(st, project, session, api, text, markup=None):
     if not ok:
         return
     try:
-        api.call("sendMessage", chat_id=project.chat_id, text=text,
-                 message_thread_id=topic, reply_markup=markup)
+        return api.call("sendMessage", chat_id=project.chat_id, text=text,
+                        message_thread_id=topic, reply_markup=markup)
     except TelegramError:
-        pass
+        return None
+
+
+def _send_finished(st, project, session, api, text, markup):
+    """Send "finished" and remember which session it belongs to, so a reply to it
+    routes back there (router: msgmap/)."""
+    res = _send(st, project, session, api, text, markup)
+    mid = res.get("message_id") if isinstance(res, dict) else None
+    if isinstance(mid, int) and not isinstance(mid, bool):
+        st.put_record("msgmap", mid, {"session_id": session["session_id"]})
 
 
 def _clear_elsewhere(cur_id, pid, start):
@@ -245,7 +254,10 @@ def _notify(st, project, p, sid, env, proc_pair, cur_id, api_factory, t0):
         text, markup = cards.finished_text(_label(s), last if isinstance(last, str) else "")
     deadline = t0 + BUDGET
     api = _Budgeted(api_factory(project.bot_token), deadline)
-    _network(lambda: _send(st, project, s, api, text, markup), deadline)
+    if event == "Stop":
+        _network(lambda: _send_finished(st, project, s, api, text, markup), deadline)
+    else:
+        _network(lambda: _send(st, project, s, api, text, markup), deadline)
 
 
 def _permission(st, project, p, sid, env, proc_pair, cur_id, api_factory):
@@ -255,8 +267,28 @@ def _permission(st, project, p, sid, env, proc_pair, cur_id, api_factory):
     s = st.get_session(sid)
     if not isinstance(s, dict):  # started before install: register on first sight
         s = _write_session(st, p, sid, env, proc_pair(), None, cur_id)
-    return waiter.handle_permission(p, project, st, s, api_factory(project.bot_token),
-                                    topic_fn=ensure_topic)
+    held = []  # the PollLock, created once, when this hook polls for itself
+    poll = {}
+
+    def poll_fallback():
+        """No leader for this bot: poll it ourselves (§6.5 step 2), routing every
+        update with the same code as the monitor, so nothing meant for other
+        sessions is lost."""
+        if not held:
+            held.append(lock.PollLock(st.dir))
+        lk = held[0]
+        if not lk.held and not lk.try_acquire():
+            return
+        if not poll:
+            poll["cfg"], poll["api"] = config.load(), api_factory(project.bot_token)
+        leader.poll_once(project, poll["cfg"], poll["api"], lk, st, timeout=2)
+
+    try:
+        return waiter.handle_permission(p, project, st, s, api_factory(project.bot_token),
+                                        topic_fn=ensure_topic, poll_fallback=poll_fallback)
+    finally:
+        if held:
+            held[0].release()
 
 
 def main(stdin_text, env, api_factory=_default_api, proc_info=None):
