@@ -199,5 +199,125 @@ class HookTests(unittest.TestCase):
             self.assertEqual(out, "")
 
 
+class SlowApi(FakeApi):
+    def call(self, method, **params):
+        time.sleep(1.0)
+        return super().call(method, **params)
+
+
+class ReviewFixTests(unittest.TestCase):
+    def test_slow_network_stays_under_budget(self):
+        with temp_data_dir():
+            setup_project()
+            p = make_payload("SessionStart")
+            run(p)
+            t = time.time()
+            out, _ = run(make_payload("Stop", session_id=p["session_id"],
+                                      last_assistant_message="x"), SlowApi())
+            self.assertEqual(out, "")
+            self.assertLess(time.time() - t, 2.0)
+
+    def test_transport_failure_on_topic_skips_send(self):
+        with temp_data_dir():
+            setup_project()
+            p = make_payload("SessionStart")
+            run(p)
+            api = FakeApi(responses={"createForumTopic": [TelegramError("net")]})
+            run(make_payload("Stop", session_id=p["session_id"], last_assistant_message="x"), api)
+            self.assertEqual([c[0] for c in api.calls], ["createForumTopic"])
+
+    def test_topics_unsupported_is_cached(self):
+        with temp_data_dir():
+            setup_project()
+            p = make_payload("SessionStart")
+            run(p)
+            api = FakeApi(responses={"createForumTopic": [TelegramError("no topics", 400)]})
+            run(make_payload("Stop", session_id=p["session_id"], last_assistant_message="x"), api)
+            self.assertEqual([c[0] for c in api.calls], ["createForumTopic", "sendMessage"])
+            self.assertIsNone(api.calls[1][1]["message_thread_id"])
+            api2 = FakeApi()
+            run(make_payload("Stop", session_id=p["session_id"], last_assistant_message="y"), api2)
+            self.assertEqual([c[0] for c in api2.calls], ["sendMessage"])
+
+    def test_unregistered_session_is_registered_once(self):
+        with temp_data_dir():
+            st = setup_project()
+            sid = "unseen1"
+            api = FakeApi(responses={"createForumTopic": [{"message_thread_id": 8}]})
+            run(make_payload("Stop", session_id=sid, last_assistant_message="a"), api)
+            s = st.get_session(sid)
+            self.assertEqual(s["topic_id"], 8)
+            self.assertIsNone(s["secret"])
+            self.assertTrue(s["account"])
+            api2 = FakeApi()
+            run(make_payload("Notification", session_id=sid, message="m"), api2)
+            self.assertEqual([c[0] for c in api2.calls], ["sendMessage"])
+            self.assertEqual(api2.calls[0][1]["message_thread_id"], 8)
+
+    def test_blocked_stop_still_closes_main_cards(self):
+        with temp_data_dir():
+            st = setup_project()
+            c = st.add_card({"session_id": "s1", "agent_id": None})
+            _, api = run(make_payload("Stop", session_id="s1",
+                                      background_tasks=[{"type": "workflow", "status": "running"}]))
+            self.assertEqual(api.calls, [])
+            self.assertEqual(st.get_card(c)["status"], "closed")
+
+    def test_missing_bridge_exits_silently(self):
+        import subprocess
+        import sys
+        import tempfile
+        import shutil
+        src = os.path.join(os.path.dirname(hook.__file__), "hook.py")
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as empty:
+            shutil.copy(src, d)
+            env = dict(os.environ, PYTHONPATH=empty)
+            r = subprocess.run([sys.executable, os.path.join(d, "hook.py")], cwd=d, env=env,
+                               input=json.dumps(make_payload("Stop")).encode(),
+                               capture_output=True, timeout=20)
+            self.assertEqual((r.returncode, r.stdout, r.stderr), (0, b"", b""))
+
+    def test_clear_with_unknown_start_does_not_migrate(self):
+        with temp_data_dir():
+            st = setup_project()
+            p = make_payload("SessionStart")
+            run(p, proc=(4242, None))
+            p2 = make_payload("SessionStart", source="clear")
+            run(p2, proc=(4242, None))
+            self.assertIsNotNone(st.get_session(p["session_id"]))
+
+    def test_clear_cleans_stale_session_in_other_project(self):
+        with temp_data_dir():
+            st = setup_project()
+            root = paths.project_root(os.getcwd())
+            other_root = root + "-other"
+            cfg = config.load()
+            cfg.projects[other_root] = config.Project(other_root, "o", "9:T", 1)
+            config.save(cfg)
+            other = state.ProjectState(paths.project_id(other_root))
+            other.put_session({"session_id": "old1", "claude_pid": 4242, "claude_start": 1000,
+                               "topic_id": 55})
+            card = other.add_card({"session_id": "old1"})
+            p2 = make_payload("SessionStart", source="clear")
+            run(p2)
+            self.assertIsNone(other.get_session("old1"))
+            self.assertEqual(other.get_card(card)["outcome"], "session cleared")
+            self.assertIsNone(st.get_session(p2["session_id"])["topic_id"])
+
+    def test_last_nudge_kept_on_compact_and_nudge_redacted(self):
+        with temp_data_dir():
+            st = setup_project()
+            p = make_payload("SessionStart")
+            run(p)
+            sid = p["session_id"]
+            _, api = run(make_payload("Notification", session_id=sid,
+                                      message="password=hunter2hunter2 ok"))
+            self.assertNotIn("hunter2hunter2", api.calls[-1][1]["text"])
+            nudged = st.get_session(sid)["last_nudge"]
+            self.assertGreater(nudged, 0)
+            run(dict(p, source="compact"))
+            self.assertEqual(st.get_session(sid)["last_nudge"], nudged)
+
+
 if __name__ == "__main__":
     unittest.main()
