@@ -70,11 +70,24 @@ def _topics_file(st):
     return st.dir / "topics.json"
 
 
+TOPICS_TTL = 86400
+_TOPIC_WORDS = ("not a forum", "topics", "forum", "topic_")
+
+
+def _topics_unsupported(st, project):
+    c = fsutil.read_json(_topics_file(st), {})
+    if not isinstance(c, dict) or not c.get("topics_unsupported"):
+        return False
+    at = c.get("at")
+    return (c.get("chat_id") == project.chat_id and isinstance(at, (int, float))
+            and 0 <= time.time() - at < TOPICS_TTL)
+
+
 def _topic(st, project, session, api):
     """Returns (topic_id or None, ok). ok is False after a transport failure."""
     if session.get("topic_id") is not None:
         return session["topic_id"], True
-    if (fsutil.read_json(_topics_file(st), {}) or {}).get("topics_unsupported"):
+    if _topics_unsupported(st, project):
         return None, True
     name = ("%s / %s" % (session.get("account", ""), _label(session)))[:128]
     try:
@@ -83,9 +96,11 @@ def _topic(st, project, session, api):
         code = getattr(e, "code", None)
         if code is None:
             return None, False
-        if 400 <= code < 500 and code != 429:  # Telegram refused topics here: stop trying
+        desc = str(getattr(e, "description", "") or "").lower()
+        if any(w in desc for w in _TOPIC_WORDS):  # topics-specific refusal: stop trying for a while
             try:
-                fsutil.atomic_write_json(_topics_file(st), {"topics_unsupported": True})
+                fsutil.atomic_write_json(_topics_file(st), {
+                    "topics_unsupported": True, "chat_id": project.chat_id, "at": time.time()})
             except Exception:
                 pass
         return None, True
@@ -136,7 +151,10 @@ def _write_session(st, p, sid, env, proc_info, source, cur_id):
         if old and old.get("session_id") != sid:
             st.migrate_session(old["session_id"], sid)
             existing = st.get_session(sid)
-        _clear_elsewhere(cur_id, pid, start)
+        try:
+            _clear_elsewhere(cur_id, pid, start)
+        except Exception:
+            pass
     prev = existing or {}
     title = p.get("session_title")
     session = {

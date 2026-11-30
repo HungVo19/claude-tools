@@ -231,7 +231,7 @@ class ReviewFixTests(unittest.TestCase):
             setup_project()
             p = make_payload("SessionStart")
             run(p)
-            api = FakeApi(responses={"createForumTopic": [TelegramError("no topics", 400)]})
+            api = FakeApi(responses={"createForumTopic": [TelegramError("Bad Request: the chat is not a forum", 400)]})
             run(make_payload("Stop", session_id=p["session_id"], last_assistant_message="x"), api)
             self.assertEqual([c[0] for c in api.calls], ["createForumTopic", "sendMessage"])
             self.assertIsNone(api.calls[1][1]["message_thread_id"])
@@ -317,6 +317,56 @@ class ReviewFixTests(unittest.TestCase):
             self.assertGreater(nudged, 0)
             run(dict(p, source="compact"))
             self.assertEqual(st.get_session(sid)["last_nudge"], nudged)
+
+
+class TopicCacheTests(unittest.TestCase):
+    def _stop(self, st, err):
+        p = make_payload("SessionStart")
+        run(p)
+        api = FakeApi(responses={"createForumTopic": [err]})
+        run(make_payload("Stop", session_id=p["session_id"], last_assistant_message="x"), api)
+        return api
+
+    def test_unrelated_errors_do_not_poison_cache(self):
+        for err in [TelegramError("Unauthorized", 401),
+                    TelegramError("Forbidden: bot was kicked from the chat", 403),
+                    TelegramError("Telegram returned an invalid response (HTTP 407)", 407),
+                    TelegramError("Bad Request: chat not found", 400)]:
+            with temp_data_dir():
+                st = setup_project()
+                api = self._stop(st, err)
+                self.assertEqual([c[0] for c in api.calls], ["createForumTopic", "sendMessage"])
+                self.assertFalse((st.dir / "topics.json").exists())
+
+    def test_not_a_forum_sets_cache(self):
+        with temp_data_dir():
+            st = setup_project()
+            self._stop(st, TelegramError("Bad Request: the chat is not a forum", 400))
+            c = json.loads((st.dir / "topics.json").read_text())
+            self.assertEqual((c["topics_unsupported"], c["chat_id"]), (True, 77))
+
+    def _cache_then_stop(self, st, **cache):
+        from bridge import fsutil
+        fsutil.atomic_write_json(st.dir / "topics.json", dict(topics_unsupported=True, **cache))
+        p = make_payload("SessionStart")
+        run(p)
+        api = FakeApi()
+        run(make_payload("Stop", session_id=p["session_id"], last_assistant_message="x"), api)
+        return [c[0] for c in api.calls]
+
+    def test_cache_ignored_for_other_chat_or_when_old(self):
+        with temp_data_dir():
+            st = setup_project()
+            self.assertEqual(self._cache_then_stop(st, chat_id=999, at=time.time()),
+                             ["createForumTopic", "sendMessage"])
+        with temp_data_dir():
+            st = setup_project()
+            self.assertEqual(self._cache_then_stop(st, chat_id=77, at=time.time() - 90000),
+                             ["createForumTopic", "sendMessage"])
+        with temp_data_dir():
+            st = setup_project()
+            self.assertEqual(self._cache_then_stop(st, chat_id=77, at=time.time()),
+                             ["sendMessage"])
 
 
 if __name__ == "__main__":

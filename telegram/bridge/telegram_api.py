@@ -18,6 +18,7 @@ def scrub(text, token):
 class TelegramError(Exception):
     def __init__(self, message, code=None, retry_after=None):
         super().__init__(message)
+        self.description = str(message)  # already scrubbed by Api._err
         self.code = code
         self.retry_after = retry_after
 
