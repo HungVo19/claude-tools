@@ -210,6 +210,17 @@ def _show_more(card, m, api):
 def _ref(st, project, key, ref, action, m, answer, api):
     kind, uid, text = ref.get("type"), router._int(ref.get("update_id")), ref.get("text")
     chat, mid = router._d(m.get("chat")).get("id"), m.get("message_id")
+    if kind in ("continue", "resume"):
+        from . import commands
+        res = commands.conversation_tap(st, project, key, ref, action)
+        if res is None:
+            answer(NOT_AVAILABLE)
+            return
+        toast, text, markup = res
+        answer(toast)
+        router.call(api, "editMessageText", chat_id=chat, message_id=mid, text=text,
+                    reply_markup=markup)
+        return
     if kind == "new":
         from . import commands
         done = commands.pick(st, project, key, ref, action)

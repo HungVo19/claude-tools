@@ -65,6 +65,15 @@ class CommandTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 launch.command_for(job)
 
+    def test_command_for_refuses_bad_session_id(self):
+        for sid in ("", "a b", "a&calc", "../x", "x" * 101, "-flag", "--help", 'a"b', "a%PATH%",
+                    "a\nb", 5, None):
+            with self.assertRaises(ValueError, msg=repr(sid)):
+                launch.command_for({"mode": "resume", "session_id": sid})
+        with mock.patch("shutil.which", return_value="C:/npm/claude.cmd"):
+            self.assertEqual(launch.command_for({"mode": "resume", "session_id": "ab-12_CD"}),
+                             ["C:/npm/claude.cmd", "--resume", "ab-12_CD"])
+
 
 class MainTests(unittest.TestCase):
     def setUp(self):

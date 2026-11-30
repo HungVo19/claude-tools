@@ -7,9 +7,9 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from bridge import accounts, commands, router
+from bridge import accounts, commands, config, router, transcripts
 from tests.tg.fakes import FakeApi, temp_data_dir
-from tests.tg.test_router import add_session, answers, cb, msg, sent, setup
+from tests.tg.test_router import add_session, answers, cb, inbox, msg, sent, setup
 
 HOME_CLAUDE = Path.home() / ".claude"
 BREAKAWAY = 0x01000000
@@ -206,15 +206,283 @@ class SessionsAndHelpTests(unittest.TestCase):
         for m in sent(self.api):
             for c in ("/new [prompt]", "/sessions", "/continue", "/resume", "/help"):
                 self.assertIn(c, m["text"])
-            self.assertIn("coming soon", m["text"])
+            self.assertNotIn("coming soon", m["text"])
             self.assertIn("proj", m["text"])
 
-    def test_continue_and_unknown(self):
-        self.route(msg(1, "/continue"))
+    def test_unknown(self):
         self.route(msg(2, "/bogus"))
-        texts = [m["text"] for m in sent(self.api)]
-        self.assertIn("coming soon", texts[0].lower())
-        self.assertIn("/help", texts[1])
+        self.assertIn("/help", sent(self.api)[-1]["text"])
+
+def conv(i, cwd, config_dir=None, title=None, ago=3600 * 2):
+    return transcripts.Conversation(
+        session_id="sid-%d" % i, config_dir=str(config_dir or HOME_CLAUDE), account="b@x" if config_dir else "a@x",
+        cwd=cwd, mtime=time.time() - ago - i, title=title if title is not None else "Talk %d" % i)
+
+
+class ConversationTests(unittest.TestCase):
+    """/continue and /resume over a patched conversation list."""
+
+    def setUp(self):
+        self.enterContext(temp_data_dir())
+        self.project, self.cfg, self.st = setup()
+        self.api = FakeApi()
+        self.cwd = tempfile.mkdtemp(prefix="ct-conv-")
+        self.addCleanup(os.rmdir, self.cwd)
+        self.other = os.path.join(tempfile.gettempdir(), "ct-acct2")
+        self.acc = _Accounts(self, self.other)
+        self.convs = []
+        self.listed = self.enterContext(mock.patch.object(
+            transcripts, "list_conversations",
+            side_effect=lambda root, limit=5, offset=0: self.convs[offset:offset + limit]))
+
+    def route(self, update):
+        router.route(self.st, self.project, self.cfg, update, self.api)
+
+    def last_markup(self):
+        for m, p in reversed(self.api.calls):
+            if p.get("reply_markup"):
+                return p["reply_markup"]["inline_keyboard"]
+        return None
+
+    def edits(self):
+        return [p for m, p in self.api.calls if m == "editMessageText"]
+
+    def test_continue_none(self):
+        self.route(msg(1, "/continue"))
+        self.assertEqual(sent(self.api)[-1]["text"], "No earlier conversations for proj.")
+        self.assertEqual(self.listed.call_args[0][0], self.project.root)
+
+    def test_continue_confirm_then_job(self):
+        self.convs = [conv(0, self.cwd, self.other, title="Fix the bug"), conv(1, self.cwd)]
+        self.route(msg(1, "/continue"))
+        m = sent(self.api)[-1]
+        self.assertEqual(m["text"], 'Continue "Fix the bug" (b@x, 2 h ago)?')
+        rows = m["reply_markup"]["inline_keyboard"]
+        ref = rows[0][0]["callback_data"][:12]
+        self.assertEqual([r[0]["text"] for r in rows], ["Continue", "Cancel"])
+        self.assertEqual([r[0]["callback_data"] for r in rows], [ref + ":c", ref + ":x"])
+        rec = self.st.get_record("refs", ref)
+        self.assertLess(abs(rec.pop("created") - time.time()), 60)
+        self.assertEqual(rec, {"type": "continue", "session_id": "sid-0", "config_dir": self.other,
+                               "cwd": self.cwd, "text": ""})
+        self.acc.tab.assert_not_called()
+        self.route(cb(2, ref + ":c"))
+        [job] = jobs(self.st)
+        self.assertEqual(job["mode"], "resume")
+        self.assertEqual(job["session_id"], "sid-0")
+        self.assertEqual(job["project_dir"], self.cwd)
+        self.assertEqual(job["config_dir"], self.other)
+        self.assertEqual(job["project_id"], self.st.dir.name)
+        self.assertLess(abs(job["created"] - time.time()), 60)
+        self.acc.tab.assert_called_once()
+        path, project = self.acc.tab.call_args[0]
+        self.assertEqual(json.loads(Path(path).read_text(encoding="utf-8")), job)
+        self.assertIs(project, self.project)
+        self.assertTrue(answers(self.api)[-1].startswith("▶ Resuming"))
+        self.assertTrue(self.edits()[-1]["text"].startswith("▶ Resuming"))
+        self.assertIsNone(self.st.get_record("refs", ref))
+        self.assertEqual(inbox(self.st, "sid-0"), [])
+        self.route(cb(3, ref + ":c"))  # second tap: nothing more starts
+        self.assertEqual(len(jobs(self.st)), 1)
+
+    def test_continue_home_account_has_no_config_dir(self):
+        self.convs = [conv(0, self.cwd)]
+        self.route(msg(1, "/continue"))
+        self.route(cb(2, self.last_markup()[0][0]["callback_data"]))
+        self.assertIsNone(jobs(self.st)[0]["config_dir"])
+
+    def test_continue_with_text_delivers_to_inbox(self):
+        self.convs = [conv(0, self.cwd)]
+        self.route(msg(1, "/continue  and then add tests\nplease"))
+        ref = self.last_markup()[0][0]["callback_data"][:12]
+        self.assertEqual(self.st.get_record("refs", ref)["text"], "and then add tests\nplease")
+        self.assertEqual(inbox(self.st, "sid-0"), [])  # nothing until Continue is tapped
+        self.route(cb(2, ref + ":c"))
+        self.assertEqual(inbox(self.st, "sid-0"), ["and then add tests\nplease"])
+        [f] = (self.st.dir / "inbox" / "sid-0").glob("*.txt")
+        self.assertGreaterEqual(int(f.stem), 9_000_000_000_000)
+
+    def test_synthetic_ids_unique(self):
+        self.convs = [conv(0, self.cwd)]
+        for i in range(3):
+            self.route(msg(10 + i, "/continue text %d" % i))
+            self.route(cb(20 + i, self.last_markup()[0][0]["callback_data"]))
+        self.assertEqual(inbox(self.st, "sid-0"), ["text 0", "text 1", "text 2"])
+
+    def test_continue_cancel(self):
+        self.convs = [conv(0, self.cwd)]
+        self.route(msg(1, "/continue hi"))
+        ref = self.last_markup()[0][0]["callback_data"][:12]
+        self.route(cb(2, ref + ":x"))
+        self.assertEqual(jobs(self.st), [])
+        self.assertIsNone(self.st.get_record("refs", ref))
+        self.assertEqual(self.edits()[-1]["text"], "Cancelled")
+        self.assertEqual(inbox(self.st, "sid-0"), [])
+
+    def test_continue_open_conversation_refused(self):
+        add_session(self.st, "sid-0", topic=10, title="the talk")
+        self.convs = [conv(0, self.cwd)]
+        self.route(msg(1, "/continue"))
+        text = sent(self.api)[-1]["text"]
+        self.assertTrue(text.startswith("Already open — reply in its topic"), text)
+        self.assertIn("the talk", text)
+        self.assertIsNone(sent(self.api)[-1].get("reply_markup"))
+
+    def test_already_open_links_topic_in_supergroup(self):
+        self.project = config.Project("D:/x/proj", "proj", "123:TOK", -1001234567)
+        self.cfg = config.Config(5, {self.project.root: self.project})
+        add_session(self.st, "sid-0", topic=10)
+        self.convs = [conv(0, self.cwd)]
+        commands.handle(self.st, self.project, self.cfg, msg(1, "/continue", chat=-1001234567)["message"],
+                        self.api)
+        self.assertIn("https://t.me/c/1234567/10", sent(self.api)[-1]["text"])
+
+    def test_resume_open_conversation_refused(self):
+        self.convs = [conv(0, self.cwd), conv(1, self.cwd)]
+        self.route(msg(1, "/resume"))
+        rows = self.last_markup()
+        add_session(self.st, "sid-1", topic=10, title="opened meanwhile")
+        self.route(cb(2, rows[1][0]["callback_data"]))
+        self.assertEqual(jobs(self.st), [])
+        self.acc.tab.assert_not_called()
+        self.assertTrue(answers(self.api)[-1].startswith("Already open"))
+
+    def test_dead_session_record_is_not_open(self):
+        add_session(self.st, "sid-0", alive=False)
+        self.convs = [conv(0, self.cwd)]
+        self.route(msg(1, "/continue"))
+        self.assertTrue(sent(self.api)[-1]["text"].startswith("Continue"))
+
+    def test_resume_lists_five_and_resumes(self):
+        self.convs = [conv(i, self.cwd, ago=600) for i in range(5)]
+        self.convs[2] = conv(2, self.cwd, self.other, title="T" * 80, ago=600)
+        self.route(msg(1, "/resume"))
+        rows = self.last_markup()
+        self.assertEqual(len(rows), 5)
+        ref = rows[0][0]["callback_data"][:12]
+        self.assertEqual([r[0]["callback_data"] for r in rows], [ref + ":r%d" % i for i in range(5)])
+        self.assertEqual(rows[0][0]["text"], "Talk 0 · a@x · 10 min ago")
+        long_label = rows[2][0]["text"]
+        self.assertTrue(long_label.endswith(" · b@x · 10 min ago"), long_label)
+        self.assertLessEqual(len(long_label.encode("utf-16-le")) // 2, 64)
+        rec = self.st.get_record("refs", ref)
+        self.assertEqual(rec["type"], "resume")
+        self.assertEqual(rec["offset"], 0)
+        self.assertEqual(rec["items"][2], {"session_id": "sid-2", "config_dir": self.other,
+                                           "cwd": self.cwd})
+        self.route(cb(2, ref + ":r2"))
+        [job] = jobs(self.st)
+        self.assertEqual((job["mode"], job["session_id"], job["config_dir"]),
+                         ("resume", "sid-2", self.other))
+        self.assertTrue(self.edits()[-1]["text"].startswith("▶ Resuming"))
+        self.assertIsNone(self.st.get_record("refs", ref))
+
+    def test_resume_none(self):
+        self.route(msg(1, "/resume"))
+        self.assertEqual(sent(self.api)[-1]["text"], "No earlier conversations for proj.")
+
+    def test_resume_more_page(self):
+        self.convs = [conv(i, self.cwd) for i in range(7)]
+        self.route(msg(1, "/resume"))
+        rows = self.last_markup()
+        self.assertEqual(len(rows), 6)
+        ref = rows[0][0]["callback_data"][:12]
+        self.assertEqual(rows[5][0], {"text": "More ▸", "callback_data": ref + ":m"})
+        self.route(cb(2, ref + ":m"))
+        e = self.edits()[-1]
+        page2 = e["reply_markup"]["inline_keyboard"]
+        self.assertEqual(len(page2), 2)  # no More: nothing after these
+        ref2 = page2[0][0]["callback_data"][:12]
+        self.assertNotEqual(ref2, ref)
+        self.assertIsNone(self.st.get_record("refs", ref))
+        rec = self.st.get_record("refs", ref2)
+        self.assertEqual(rec["offset"], 5)
+        self.assertEqual([i["session_id"] for i in rec["items"]], ["sid-5", "sid-6"])
+        self.route(cb(3, ref2 + ":r1"))
+        self.assertEqual(jobs(self.st)[0]["session_id"], "sid-6")
+
+    def test_more_when_exactly_five(self):
+        self.convs = [conv(i, self.cwd) for i in range(5)]
+        self.route(msg(1, "/resume"))
+        self.assertEqual(len(self.last_markup()), 5)
+
+    def test_expired_ref_refused(self):
+        self.convs = [conv(i, self.cwd) for i in range(7)]
+        self.route(msg(1, "/continue"))
+        cref = self.last_markup()[0][0]["callback_data"][:12]
+        self.route(msg(2, "/resume"))
+        rref = self.last_markup()[0][0]["callback_data"][:12]
+        for ref in (cref, rref):
+            rec = self.st.get_record("refs", ref)
+            rec["created"] = time.time() - 601
+            self.st.put_record("refs", ref, rec)
+        self.route(cb(3, cref + ":c"))
+        self.assertIn("Expired", answers(self.api)[-1])
+        self.route(cb(4, rref + ":r0"))
+        self.assertIn("Expired", answers(self.api)[-1])
+        self.assertEqual(jobs(self.st), [])
+        self.acc.tab.assert_not_called()
+        self.assertIsNone(self.st.get_record("refs", cref))
+
+    def test_expired_more_refused(self):
+        self.convs = [conv(i, self.cwd) for i in range(7)]
+        self.route(msg(1, "/resume"))
+        ref = self.last_markup()[0][0]["callback_data"][:12]
+        rec = self.st.get_record("refs", ref)
+        rec["created"] = "soon"
+        self.st.put_record("refs", ref, rec)
+        self.route(cb(2, ref + ":m"))
+        self.assertIn("Expired", answers(self.api)[-1])
+
+    def test_bad_actions_not_available(self):
+        self.convs = [conv(i, self.cwd) for i in range(2)]
+        self.route(msg(1, "/resume"))
+        ref = self.last_markup()[0][0]["callback_data"][:12]
+        for action in ("r2", "r01", "c", "n0", "rx"):
+            self.route(cb(2, ref + ":" + action))
+            self.assertEqual(answers(self.api)[-1], "Not available", action)
+        self.assertEqual(jobs(self.st), [])
+        self.assertIsNotNone(self.st.get_record("refs", ref))
+
+    def test_cwd_falls_back_when_folder_gone(self):
+        gone = os.path.join(self.cwd, "deleted-sub")
+        self.convs = [conv(0, gone)]
+        self.route(msg(1, "/continue"))
+        self.route(cb(2, self.last_markup()[0][0]["callback_data"]))
+        self.assertEqual(jobs(self.st)[0]["project_dir"], self.project.root)
+
+    def test_account_gone_refused(self):
+        self.convs = [conv(0, self.cwd, self.other)]
+        self.route(msg(1, "/continue"))
+        self.acc.dirs.remove(Path(self.other))
+        self.route(cb(2, self.last_markup()[0][0]["callback_data"]))
+        self.assertEqual(jobs(self.st), [])
+        self.assertIn("no longer", answers(self.api)[-1])
+
+    def test_bad_session_id_in_ref_refused(self):
+        self.convs = [conv(0, self.cwd)]
+        self.route(msg(1, "/continue"))
+        ref = self.last_markup()[0][0]["callback_data"][:12]
+        rec = self.st.get_record("refs", ref)
+        rec["session_id"] = "a & calc"
+        self.st.put_record("refs", ref, rec)
+        self.route(cb(2, ref + ":c"))
+        self.assertEqual(jobs(self.st), [])
+        self.acc.tab.assert_not_called()
+
+    def test_tab_failure_removes_job_and_keeps_text(self):
+        self.acc.tab.side_effect = OSError("no terminal")
+        self.convs = [conv(0, self.cwd)]
+        self.route(msg(1, "/continue hi"))
+        self.route(cb(2, self.last_markup()[0][0]["callback_data"]))
+        self.assertEqual(jobs(self.st), [])
+        self.assertEqual(inbox(self.st, "sid-0"), [])
+        self.assertIn("Couldn't", answers(self.api)[-1])
+
+    def test_untitled_conversation_uses_id(self):
+        self.convs = [conv(0, self.cwd, title="")]
+        self.route(msg(1, "/continue"))
+        self.assertIn('"sid-0"', sent(self.api)[-1]["text"])
 
 
 class OpenTabTests(unittest.TestCase):

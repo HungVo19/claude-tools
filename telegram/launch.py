@@ -24,6 +24,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 MAX_AGE = 600  # a job older than 10 minutes never starts a session
 PENDING_ENV = "CT_PENDING_PROMPT_FILE"
 _PROJECT_ID = re.compile(r"[0-9a-f]{12}")
+SID_RE = re.compile(r"^[A-Za-z0-9_-]{1,100}$")  # as hook.py; checked again here
 
 
 def _same_dir(a, b):
@@ -55,7 +56,8 @@ def command_for(job):
         return [claude, prompt] if prompt else [claude]
     if mode == "resume":
         sid = job.get("session_id")
-        if not isinstance(sid, str) or not sid:
+        # a .cmd claude puts the id on cmd.exe's command line; a leading '-' would read as a flag
+        if not isinstance(sid, str) or not SID_RE.fullmatch(sid) or sid.startswith("-"):
             raise ValueError("bad session id")
         return [claude, "--resume", sid]
     raise ValueError("bad mode")
