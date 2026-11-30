@@ -31,3 +31,25 @@ def make_payload(event, **fields):
     }
     p.update(fields)
     return p
+
+
+class FakeApi:
+    """Drop-in replacement for bridge.telegram_api.Api in tests."""
+
+    def __init__(self, responses=None, fail_with=None):
+        self.token = "123:FAKE"
+        self.calls = []
+        self.responses = {k: list(v) for k, v in (responses or {}).items()}
+        self.fail_with = fail_with
+
+    def call(self, method, **params):
+        self.calls.append((method, params))
+        if self.fail_with is not None:
+            raise self.fail_with
+        queue = self.responses.get(method)
+        if queue:
+            item = queue.pop(0)
+            if isinstance(item, Exception):
+                raise item
+            return item
+        return [] if method == "getUpdates" else {}
