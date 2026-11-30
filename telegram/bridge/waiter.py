@@ -133,6 +133,10 @@ def handle_permission(payload, project, st, session, api, now=time.time, clock=t
             "waiter_pid": os.getpid(), "waiter_start": proc.start_time(os.getpid()),
         }
         card_id = st.add_card(record)
+        try:  # a turn that needed an answer always ends with "Finished" (hook.py)
+            st.update_session(session.get("session_id"), turn_had_card=True)
+        except Exception:
+            pass
         text, markup = _RENDER[kind](card_id, payload,
                                      label=SUBAGENT_LABEL if agent else "")
 

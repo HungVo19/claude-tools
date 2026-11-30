@@ -290,6 +290,10 @@ def _deliver(found, cfg, anc, named, out):
         return (st, cur)  # leave the inbox for when a SessionStart sets a secret
     texts = st.take_inbox(cur["session_id"])
     if texts:
+        try:  # the user is away: this turn ends with "Finished" (hook.py)
+            st.update_session(cur["session_id"], turn_from_telegram=True)
+        except Exception:
+            _log_exc("turn flag")
         for text in texts:
             out.write(format_line(cur["secret"], text) + "\n")
         out.flush()

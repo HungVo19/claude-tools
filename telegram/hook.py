@@ -15,7 +15,8 @@ from pathlib import Path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 try:  # a broken or half-written install must still exit 0 silently
-    from bridge import accounts, cards, config, fsutil, leader, lock, paths, proc, state, waiter
+    from bridge import (accounts, cards, config, fsutil, leader, lock, paths, proc, state,
+                        transcripts, waiter)
     from bridge.cards import input_hash
     from bridge.waiter import MAIN_DEADLINE, SUBAGENT_DEADLINE, wait_for_answer  # noqa: F401
     from bridge.telegram_api import Api, TelegramError
@@ -29,6 +30,9 @@ except BaseException:
 
 STOP_BLOCKING_TYPES = {"subagent", "workflow", "teammate"}
 NUDGE_INTERVAL = 1800
+FINISHED_MIN_SECONDS = 60  # a shorter turn sends no "Finished"; projects.json may override
+RENAME_EVERY = 180  # at most one topic rename per this many seconds
+TOPIC_NAME_MAX = 128  # Telegram's limit, in UTF-16 units
 BUDGET = 1.7  # total seconds one invocation may spend on the network
 CALL_TIMEOUT = 1.5
 FALLBACK_TIMEOUT = 4  # socket timeout of the hook's own poller for ordinary calls
@@ -82,13 +86,68 @@ def _topics_unsupported(st, project):
             and 0 <= time.time() - at < TOPICS_TTL)
 
 
+def _num(x):
+    return x if isinstance(x, (int, float)) and not isinstance(x, bool) else None
+
+
+def topic_name(st, session):
+    """`<title>` or, once the project has seen several accounts, `<title> · <account>`.
+    The title: the conversation's custom title, its AI title, or a placeholder."""
+    title = transcripts.session_title(session.get("transcript_path")) or ""
+    title = " ".join(cards.redact(title[:cards.REDACT_INPUT_MAX]).split())
+    if not title:
+        title = "%s · %s" % (os.path.basename(str(session.get("cwd") or "").rstrip("/\\")),
+                             str(session.get("session_id", ""))[:6])
+    acct = session.get("account")
+    suffix = " · " + cards._clean(acct) if isinstance(acct, str) and acct \
+        and len(st.accounts()) > 1 else ""
+    room = TOPIC_NAME_MAX - cards._u16(suffix)
+    if room < 2:  # an absurdly long account: keep what fits
+        return cards._cut(title + suffix, TOPIC_NAME_MAX)
+    if cards._u16(title) > room:
+        title = cards._cut(title, room - 1) + "…"
+    return title + suffix
+
+
+def _save(st, session, **fields):
+    session.update(fields)
+    st.update_session(session.get("session_id"), **fields)
+
+
+def _reopen(st, project, session, api):
+    """A resumed session's closed topic: reopen it. False after a transport failure."""
+    topic = session["topic_id"]
+    try:
+        api.call("reopenForumTopic", chat_id=project.chat_id, message_thread_id=topic)
+    except TelegramError as e:
+        if getattr(e, "code", None) is None:
+            return False
+        desc = str(getattr(e, "description", "") or "").lower()
+        if getattr(e, "code", None) == 400 and ("topic" in desc or "thread" in desc) \
+                and "not_modified" not in desc and "not modified" not in desc:
+            topic = None  # the topic is gone: a new one is made
+    except Exception:
+        return False
+    st.discard_closed_topic(session["topic_id"])  # open again: never deleted while in use
+    _save(st, session, topic_id=topic, reopen=False)
+    return True
+
+
 def _topic(st, project, session, api):
     """Returns (topic_id or None, ok). ok is False after a transport failure."""
+    topic = session.get("topic_id")
+    if topic is not None and st.topic_deleted(topic):
+        _save(st, session, topic_id=None, reopen=False)
+    elif topic is not None and session.get("reopen"):
+        if not _reopen(st, project, session, api):
+            return None, False
+        if session.get("topic_id") is not None:
+            _rename(st, project, session, api, time.time())
     if session.get("topic_id") is not None:
         return session["topic_id"], True
     if _topics_unsupported(st, project):
         return None, True
-    name = ("%s / %s" % (session.get("account", ""), _label(session)))[:128]
+    name = topic_name(st, session)
     try:
         topic = api.call("createForumTopic", chat_id=project.chat_id, name=name)["message_thread_id"]
     except TelegramError as e:
@@ -105,10 +164,29 @@ def _topic(st, project, session, api):
         return None, True
     except (KeyError, TypeError):
         return None, True
-    session["topic_id"] = topic
-    if st.get_session(session.get("session_id")) is not None:
-        st.put_session(session)
+    _save(st, session, topic_id=topic, topic_name=name)
     return topic, True
+
+
+def _rename(st, project, session, api, now):
+    """Silent: give the topic the conversation's current name, at most once per
+    RENAME_EVERY seconds. A failed rename is tried again after the gap."""
+    topic = session.get("topic_id")
+    if topic is None or st.topic_deleted(topic):
+        return
+    name = topic_name(st, session)
+    last = _num(session.get("topic_renamed_at"))
+    if name == session.get("topic_name") or (last is not None and 0 <= now - last < RENAME_EVERY):
+        return
+    _save(st, session, topic_renamed_at=float(now))
+    try:
+        api.call("editForumTopic", chat_id=project.chat_id, message_thread_id=topic, name=name)
+    except TelegramError as e:
+        if "not_modified" not in str(getattr(e, "description", "") or "").lower():
+            return
+    except Exception:
+        return
+    _save(st, session, topic_name=name)
 
 
 def ensure_topic(st, project, session, api):
@@ -144,7 +222,7 @@ def _clear_elsewhere(cur_id, pid, start):
         other = state.ProjectState(other_id)
         old = other.session_by_proc(pid, start)
         if old and old.get("session_id"):
-            other.remove_session(old["session_id"])
+            other.end_session(old["session_id"], config.load().projects[root].chat_id)
             for c in other.open_cards(old["session_id"]):
                 other.close_card(c["card_id"], "session cleared")
 
@@ -167,14 +245,21 @@ def _write_session(st, p, sid, env, proc_info, source, cur_id):
             pass
     prev = existing or {}
     title = p.get("session_title")
-    session = {
+    topic, reopen = prev.get("topic_id"), prev.get("reopen") is True
+    if source == "resume":  # take the old topic back (closed: reopened on first use)
+        topic, closed = st.reclaim_topic(sid, topic)
+        reopen = (reopen or closed) and topic is not None
+    tpath = p.get("transcript_path")
+    session = dict(prev)  # keeps muted, topic_name and the like
+    session.update({
         "session_id": sid, "config_dir": str(cfg_dir), "account": accounts.account_label(cfg_dir),
         "cwd": p["cwd"], "claude_pid": pid, "claude_start": start,
-        "topic_id": prev.get("topic_id"), "secret": fresh or prev.get("secret"),
+        "topic_id": topic, "reopen": reopen, "secret": fresh or prev.get("secret"),
         "heartbeat": time.time(),
         "last_nudge": 0 if source == "clear" else prev.get("last_nudge", 0),
         "title": title if isinstance(title, str) and title else None,
-    }
+        "transcript_path": tpath if isinstance(tpath, str) and tpath else prev.get("transcript_path"),
+    })
     st.put_session(session)
     st.add_account(str(cfg_dir))
     return session
@@ -261,10 +346,10 @@ def _tool_done(st, p, sid):
             st.close_card(c["card_id"], "answered at the terminal")
 
 
-def _session_end(st, p, sid):
+def _session_end(st, project, p, sid):
     if p.get("reason") == "clear":
-        return
-    st.remove_session(sid)
+        return  # the topic moves to the new session id (SessionStart)
+    st.end_session(sid, project.chat_id)  # the leader's sweep closes its topic
     for c in st.open_cards(sid):
         st.close_card(c["card_id"], "session ended")
 
@@ -292,8 +377,10 @@ def _notify(st, project, p, sid, env, proc_pair, cur_id, api_factory, t0):
     s = st.get_session(sid)
     if not isinstance(s, dict):  # started before install: register on first sight
         s = _write_session(st, p, sid, env, proc_pair(), None, cur_id)
+    muted = s.get("muted") is True or st.project_muted()
+    now = time.time()
     if event == "Notification":
-        if st.open_cards(sid, main_only=True) or \
+        if muted or st.open_cards(sid, main_only=True) or \
                 time.time() - (s.get("last_nudge") or 0) < NUDGE_INTERVAL:
             return
         s["last_nudge"] = time.time()
@@ -304,14 +391,35 @@ def _notify(st, project, p, sid, env, proc_pair, cur_id, api_factory, t0):
             + (msg if isinstance(msg, str) else "")[:cards.REDACT_INPUT_MAX]))[0]
         markup = None
     else:
+        finished = _finished_wanted(s, project, now) and not muted
+        tpath = p.get("transcript_path")
+        fields = {"turn_started_at": None, "turn_had_card": False, "turn_from_telegram": False}
+        if isinstance(tpath, str) and tpath:
+            fields["transcript_path"] = tpath
+        _save(st, s, **fields)  # the turn is over
         last = p.get("last_assistant_message")
         text, markup = cards.finished_text(_label(s), last if isinstance(last, str) else "")
     deadline = t0 + BUDGET
     api = _Budgeted(api_factory(project.bot_token), deadline)
     if event == "Stop":
-        _network(lambda: _send_finished(st, project, s, api, text, markup), deadline)
+        def work():
+            if finished:
+                _send_finished(st, project, s, api, text, markup)
+            _rename(st, project, s, api, now)  # silent, so even when quiet or muted
+        _network(work, deadline)
     else:
         _network(lambda: _send(st, project, s, api, text, markup), deadline)
+
+
+def _finished_wanted(s, project, now):
+    """Only a turn worth hearing about: a long one, one that needed an answer
+    (a card), or one the user started from Telegram."""
+    limit = getattr(project, "finished_min_seconds", FINISHED_MIN_SECONDS)
+    if _num(limit) is None:
+        limit = FINISHED_MIN_SECONDS
+    started = _num(s.get("turn_started_at"))
+    return (started is not None and now - started >= limit) or s.get("turn_had_card") is True \
+        or s.get("turn_from_telegram") is True
 
 
 def _permission(st, project, p, sid, env, proc_pair, cur_id, api_factory):
@@ -390,10 +498,11 @@ def main(stdin_text, env, api_factory=_default_api, proc_info=None):
             _notify(st, project, p, sid, env, proc_pair, cur_id, api_factory, t0)
         elif event == "UserPromptSubmit":
             _close_main(st, sid)
+            st.update_session(sid, turn_started_at=time.time(), turn_had_card=False)
         elif event in ("PostToolUse", "PostToolUseFailure"):
             _tool_done(st, p, sid)
         elif event == "SessionEnd":
-            _session_end(st, p, sid)
+            _session_end(st, project, p, sid)
         elif event == "PermissionRequest":
             return _permission(st, project, p, sid, env, proc_pair, cur_id, api_factory)
         return ""

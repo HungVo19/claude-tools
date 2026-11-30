@@ -5,12 +5,19 @@ from dataclasses import dataclass, field
 from . import fsutil, paths
 
 
+FINISHED_MIN_SECONDS = 60  # a quicker turn sends no "Finished" (unless a card or Telegram started it)
+TOPIC_DELETE_AFTER_SECONDS = 86400  # a closed topic is deleted this long after closing
+_UNSET = object()
+
+
 @dataclass
 class Project:
     root: str
     name: str
     bot_token: str = field(repr=False)
     chat_id: "int | None"
+    finished_min_seconds: int = FINISHED_MIN_SECONDS
+    topic_delete_after_seconds: "int | None" = TOPIC_DELETE_AFTER_SECONDS  # None/negative: never
 
 
 @dataclass
@@ -41,15 +48,31 @@ def load() -> Config:
             chat = p.get("chat_id")
             if chat is not None and _int_or_none(chat) is None:
                 continue
-            projects[root] = Project(root, p["name"], p["bot_token"], chat)
+            fin = _int_or_none(p.get("finished_min_seconds"))
+            delete = p.get("topic_delete_after_seconds", _UNSET)
+            if delete is not None:
+                delete = _int_or_none(delete) if delete is not _UNSET else None
+                if delete is None:  # missing or not a number: the default
+                    delete = TOPIC_DELETE_AFTER_SECONDS
+            projects[root] = Project(root, p["name"], p["bot_token"], chat,
+                                     fin if fin is not None and fin >= 0 else FINISHED_MIN_SECONDS,
+                                     delete)
     return Config(_int_or_none(data.get("allowed_user_id")), projects)
+
+
+def _entry(p):
+    d = {"name": p.name, "bot_token": p.bot_token, "chat_id": p.chat_id}
+    if p.finished_min_seconds != FINISHED_MIN_SECONDS:  # only overrides: old files stay as they were
+        d["finished_min_seconds"] = p.finished_min_seconds
+    if p.topic_delete_after_seconds != TOPIC_DELETE_AFTER_SECONDS:
+        d["topic_delete_after_seconds"] = p.topic_delete_after_seconds
+    return d
 
 
 def save(cfg: Config) -> None:
     fsutil.atomic_write_json(_file(), {
         "allowed_user_id": cfg.allowed_user_id,
-        "projects": {root: {"name": p.name, "bot_token": p.bot_token, "chat_id": p.chat_id}
-                     for root, p in cfg.projects.items()},
+        "projects": {root: _entry(p) for root, p in cfg.projects.items()},
     })
 
 

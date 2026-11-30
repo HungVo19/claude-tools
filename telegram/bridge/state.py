@@ -34,6 +34,29 @@ def _bad(*ids):
     return False
 
 
+CLOSED_TOPICS_MAX = 1000
+
+
+def _int(x):
+    return x if isinstance(x, int) and not isinstance(x, bool) else None
+
+
+def _num(x):
+    return x if isinstance(x, (int, float)) and not isinstance(x, bool) else 0
+
+
+def _intkey(k):
+    try:
+        return int(k)
+    except (TypeError, ValueError):
+        return None
+
+
+def _label(s):
+    return s.get("topic_name") or s.get("title") or (os.path.basename(str(s.get("cwd") or "").rstrip("/\\"))
+                              + " " + str(s.get("session_id", ""))[:6]).strip()
+
+
 def _mtime(p):
     try:
         return p.stat().st_mtime
@@ -81,9 +104,113 @@ class ProjectState:
             return True  # unknown is not "gone"
 
     def remove_session(self, sid):
+        """Drops the file only (a /clear migration uses this). A session that
+        ended goes through end_session, which also records its topic."""
         if _bad(sid):
             return
         _unlink(self.dir / "sessions" / (sid + ".json"))
+
+    def update_session(self, sid, **fields):
+        """Merge fields into the current session file (re-read, so a write by
+        another process in the meantime isn't undone). False when it's gone."""
+        s = self.get_session(sid)
+        if not isinstance(s, dict):
+            return False
+        s.update(fields)
+        self.put_session(s)
+        return True
+
+    def end_session(self, sid, chat_id=None, now=None):
+        """The session is over: record its topic for the leader to close, then
+        drop the file. Local only (SessionEnd has no network budget)."""
+        s = self.get_session(sid)
+        topic = s.get("topic_id") if isinstance(s, dict) else None
+        if _int(topic) is not None:
+            self.record_ended_topic(topic, _label(s), sid, chat_id, now)
+        self.remove_session(sid)
+
+    # topics of ended sessions: ended_topics/<id>.json until closed, then
+    # closed_topics.json until deleted (a deleted one stays there, marked)
+    def record_ended_topic(self, topic_id, label, sid, chat_id=None, now=None):
+        rec = {"topic_id": topic_id, "label": label, "session_id": sid, "chat_id": chat_id,
+               "ended": float(time.time() if now is None else now)}
+        return fsutil.create_exclusive(self.dir / "ended_topics" / ("%d.json" % topic_id),
+                                       json.dumps(rec).encode("utf-8"))
+
+    def ended_topics(self):
+        return [d for d in self._dicts("ended_topics") if _int(d.get("topic_id")) is not None]
+
+    def put_ended_topic(self, rec):
+        fsutil.atomic_write_json(self.dir / "ended_topics" / ("%d.json" % rec["topic_id"]), rec)
+
+    def drop_ended_topic(self, topic_id):
+        if _int(topic_id) is not None:
+            _unlink(self.dir / "ended_topics" / ("%d.json" % topic_id))
+
+    def _closed_file(self):
+        return self.dir / "closed_topics.json"
+
+    def closed_topics(self):
+        """{str(topic id): {"session_id", "chat_id", "closed_at", ["deleted"]}}."""
+        d = fsutil.read_json(self._closed_file(), {})
+        return {k: v for k, v in d.items() if isinstance(v, dict)} if isinstance(d, dict) else {}
+
+    def _write_closed(self, d):
+        if len(d) > CLOSED_TOPICS_MAX:  # oldest first out
+            keep = sorted(d.items(), key=lambda kv: _num(kv[1].get("closed_at")))
+            d = dict(keep[-CLOSED_TOPICS_MAX:])
+        fsutil.atomic_write_json(self._closed_file(), d)
+
+    def set_closed_topic(self, topic_id, **fields):
+        d = self.closed_topics()
+        d[str(topic_id)] = dict(d.get(str(topic_id), {}), **fields)
+        self._write_closed(d)
+
+    def discard_closed_topic(self, topic_id):
+        d = self.closed_topics()
+        if d.pop(str(topic_id), None) is not None:
+            self._write_closed(d)
+
+    def topic_deleted(self, topic_id):
+        return bool(self.closed_topics().get(str(topic_id), {}).get("deleted"))
+
+    def topic_ended(self, topic_id):
+        """True for a topic whose session ended (closing, closed or deleted)."""
+        if _int(topic_id) is None:
+            return False
+        return (self.dir / "ended_topics" / ("%d.json" % topic_id)).exists()             or str(topic_id) in self.closed_topics()
+
+    def reclaim_topic(self, sid, topic_id=None):
+        """A resumed session takes its old topic back: (topic id or None, closed).
+        A close not yet done is cancelled; a deleted topic is not returned."""
+        if topic_id is None:
+            for rec in self.ended_topics():
+                if rec.get("session_id") == sid:
+                    topic_id = rec["topic_id"]
+                    break
+        if topic_id is None:
+            for k, v in self.closed_topics().items():
+                if v.get("session_id") == sid and _int(_intkey(k)) is not None:
+                    topic_id = _intkey(k)
+                    break
+        if topic_id is None:
+            return None, False
+        self.drop_ended_topic(topic_id)
+        info = self.closed_topics().get(str(topic_id))
+        if info is not None and info.get("deleted"):
+            return None, False
+        return topic_id, info is not None
+
+    # project-wide flags (state/<pid>/project.json)
+    def project_muted(self):
+        d = fsutil.read_json(self.dir / "project.json", {})
+        return isinstance(d, dict) and d.get("muted") is True
+
+    def set_project_muted(self, muted):
+        d = fsutil.read_json(self.dir / "project.json", {})
+        d = d if isinstance(d, dict) else {}
+        d["muted"] = bool(muted)
+        fsutil.atomic_write_json(self.dir / "project.json", d)
 
     def all_sessions(self):
         return self._dicts("sessions")

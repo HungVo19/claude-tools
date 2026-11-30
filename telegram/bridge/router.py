@@ -10,7 +10,8 @@ Free text goes, by the first rule that matches:
   2. the session whose topic the text was sent in;
   3. the only live session;
   4. a "which session?" keyboard when several are live;
-  5. orphan/ plus buttons when none is (decision 10).
+  5. orphan/ plus buttons when none is (decision 10), or when the text was sent
+     in the topic of a session that has ended.
 Text for a session with an open main-conversation card is held (decision 14).
 Every output is named after the update id and created exclusively, so routing
 one update twice stores it once.
@@ -147,6 +148,9 @@ def _message(st, project, cfg, uid, m, api):
     sid = _reply_target(st, m)
     if sid is None:
         sid = _topic_target(st, m)
+    if sid is None and st.topic_ended(_int(m.get("message_thread_id"))):
+        orphan(st, project, uid, text, m, api)  # its session ended: never another session's
+        return
     if sid is None:
         live = st.live_sessions()
         if len(live) > 1:

@@ -27,7 +27,16 @@ def run(payload, api=None, env=None, proc=PROC):
     return out, api
 
 
-class HookTests(unittest.TestCase):
+class _AlwaysFinished(unittest.TestCase):
+    """These tests are about how "Finished" is sent, not when: every Stop sends it
+    (test_topic_lifecycle.FinishedRuleTests covers the rule)."""
+
+    def setUp(self):
+        self.enterContext(unittest.mock.patch.object(hook, "_finished_wanted",
+                                                     return_value=True))
+
+
+class HookTests(_AlwaysFinished):
     def test_session_start_registers_and_returns_context(self):
         with temp_data_dir():
             st = setup_project()
@@ -320,7 +329,7 @@ class SlowApi(FakeApi):
         return super().call(method, **params)
 
 
-class ReviewFixTests(unittest.TestCase):
+class ReviewFixTests(_AlwaysFinished):
     def test_slow_network_stays_under_budget(self):
         with temp_data_dir():
             setup_project()
@@ -434,7 +443,7 @@ class ReviewFixTests(unittest.TestCase):
             self.assertEqual(st.get_session(sid)["last_nudge"], nudged)
 
 
-class TopicCacheTests(unittest.TestCase):
+class TopicCacheTests(_AlwaysFinished):
     def _stop(self, st, err):
         p = make_payload("SessionStart")
         run(p)

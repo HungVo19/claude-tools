@@ -149,6 +149,43 @@ def _title(head, tail):
     return cards._cut(text, TITLE_MAX)
 
 
+def own_transcript(path):
+    """The resolved path when `path` is a .jsonl file inside an account folder, else None.
+    (A hook payload names it; nothing else is ever read.)"""
+    if not isinstance(path, str) or not path:
+        return None
+    try:
+        p = Path(path).resolve()
+        if p.suffix.lower() != ".jsonl" or not p.is_file():
+            return None
+        for d in accounts.account_dirs():
+            try:
+                p.relative_to(Path(d).resolve())
+                return p
+            except ValueError:
+                continue
+    except (OSError, RuntimeError, ValueError):
+        return None
+    return None
+
+
+def session_title(path):
+    """The conversation's latest custom title, else its AI title, else None
+    (the same order as _title): the last 64 KB, then the head for a longer file."""
+    p = own_transcript(path)
+    if p is None:
+        return None
+    try:
+        size = p.stat().st_size
+        tail = _tail(p, size)
+        if tail.get("custom") or size <= TAIL_BYTES:  # the tail was the whole file
+            return tail.get("custom") or tail.get("ai")
+        head = _head(p, lambda cwd: True)[1] or {}
+    except OSError:
+        return None
+    return head.get("custom") or tail.get("ai") or head.get("ai")
+
+
 def _candidates():
     out = []
     for d in accounts.account_dirs():

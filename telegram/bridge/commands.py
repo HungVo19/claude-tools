@@ -1,4 +1,4 @@
-"""Bot commands: /new, /continue, /resume, /sessions, /help (/start).
+"""Bot commands: /new, /continue, /resume, /sessions, /mute, /unmute, /help (/start).
 
 /new writes a job file and opens a terminal tab running launch.py, which cleans
 the environment and starts claude under the chosen account (spec §6.7). The
@@ -37,6 +37,9 @@ COMMANDS = ("Commands:\n"
             "/sessions — list the open sessions\n"
             "/continue [text] — reopen the latest conversation (and send it the text)\n"
             "/resume — pick an earlier conversation to reopen\n"
+            "/mute — in a session's topic: silence its Finished and waiting messages; "
+            "in General: silence every session (cards still come through)\n"
+            "/unmute — undo /mute (send it in the same place)\n"
             "/help — this list")
 _NEW_ACTION = re.compile(r"n(0|[1-9][0-9]{0,3})")
 _RESUME_ACTION = re.compile(r"r(0|[1-9][0-9]{0,3})")
@@ -83,8 +86,29 @@ def handle(st, project, cfg, msg, api):
         continue_cmd(st, project, rest, msg, api)
     elif name == "/resume":
         resume_cmd(st, project, msg, api)
+    elif name in ("/mute", "/unmute"):
+        router.reply(api, msg, mute_cmd(st, project, msg, name == "/mute"))
     else:
         router.reply(api, msg, "Unknown command. Send /help for the list.")
+
+
+def mute_cmd(st, project, msg, muted):
+    """In a topic: that session's `muted`; in General: the whole project's."""
+    thread = router._int(msg.get("message_thread_id"))
+    if thread is None:
+        st.set_project_muted(muted)
+        return "🔕 Muted all sessions of %s" % project.name if muted else "🔔 Unmuted"
+    matches = [s for s in st.all_sessions() if s.get("topic_id") == thread
+               and isinstance(s.get("session_id"), str)]
+    live = [s for s in matches if router._live(s)]
+    target = (live or matches or [None])[0]
+    if target is None or not st.update_session(target["session_id"], muted=muted):
+        return "This topic has no open session."
+    if muted:
+        return "🔕 Muted this session (cards still come through)"
+    if st.project_muted():
+        return "🔔 Unmuted (but all of %s is still muted: send /unmute in General)" % project.name
+    return "🔔 Unmuted"
 
 
 def help_text(project):

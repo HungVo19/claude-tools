@@ -60,7 +60,7 @@ def poll_once(project, cfg, api, lk, st, timeout=25):
         st.set_offset(uid + 1)
     lk.heartbeat()
     try:
-        sweep(st, api)
+        sweep(st, api, project=project)
     except Exception:
         pass
     return routed
@@ -74,9 +74,11 @@ def _edit_terminal(api, card):
                 text=waiter._outcome_text(text, TERMINAL))
 
 
-def sweep(st, api, now=None):
+def sweep(st, api, now=None, project=None):
     """Close cards whose waiting hook died (answered at the terminal), release
-    held text, prune old files. Cheap: one pass over the open cards."""
+    held text, end sessions whose claude died, close (and later delete) the
+    topics of ended sessions, prune old files."""
+    now = time.time() if now is None else now
     for c in st.all_open_cards():
         start = c.get("waiter_start")
         if start is None or proc.is_alive(c.get("waiter_pid"), start):
@@ -87,11 +89,113 @@ def sweep(st, api, now=None):
     for sid in st.held_sessions():
         if not st.open_cards(sid, main_only=True):
             st.release_held(sid)
-    now = time.time() if now is None else now
+    chat = getattr(project, "chat_id", None)
+    _end_dead_sessions(st, chat, now)
+    _close_ended_topics(st, api, chat, now)
+    _delete_closed_topics(st, api, project, now)
     key = str(st.dir)
     if now - _last_prune.get(key, 0) >= PRUNE_EVERY:
         _last_prune[key] = now
         st.prune(now)
+
+
+ENDED_TEXT = "⏹ Session ended."
+TOPICS_PER_SWEEP = 5  # network calls per sweep stay few, even after many sessions ended
+RETRY_AFTER = 60
+CLOSE_GIVE_UP = 86400
+DELETE_GIVE_UP = 7 * 86400
+
+
+def _num(x):
+    return x if isinstance(x, (int, float)) and not isinstance(x, bool) else None
+
+
+def _topic_error(e):
+    """A 400 about the topic itself: already closed, already open, or gone."""
+    desc = str(getattr(e, "description", "") or e).lower()
+    return getattr(e, "code", None) == 400 and ("topic" in desc or "thread" in desc)
+
+
+def _end_dead_sessions(st, chat_id, now):
+    """A crashed claude never sends SessionEnd: end its session here."""
+    for s in st.all_sessions():
+        sid, pid, start = s.get("session_id"), s.get("claude_pid"), s.get("claude_start")
+        if not isinstance(sid, str) or start is None or proc.is_alive(pid, start):
+            continue
+        cur = st.get_session(sid)  # a resume may have just re-registered it
+        if isinstance(cur, dict) and (cur.get("claude_pid"), cur.get("claude_start")) == (pid, start):
+            st.end_session(sid, chat_id, now)
+
+
+def _in_use(st, topic):
+    return any(s.get("topic_id") == topic for s in st.all_sessions())
+
+
+def _close_ended_topics(st, api, chat_id, now):
+    for rec in st.ended_topics()[:TOPICS_PER_SWEEP]:
+        topic = rec["topic_id"]
+        chat = rec.get("chat_id") if router._int(rec.get("chat_id")) is not None else chat_id
+        if _in_use(st, topic):  # resumed meanwhile: it stays open
+            st.drop_ended_topic(topic)
+            continue
+        if chat is None or (_num(rec.get("retry_at")) or 0) > now:
+            continue
+        ended = _num(rec.get("ended")) or now
+        try:
+            if not rec.get("posted"):
+                api.call("sendMessage", chat_id=chat, message_thread_id=topic, text=ENDED_TEXT)
+                rec["posted"] = True
+                st.put_ended_topic(rec)
+            api.call("closeForumTopic", chat_id=chat, message_thread_id=topic)
+        except TelegramError as e:
+            if not _topic_error(e):
+                if now - ended >= CLOSE_GIVE_UP:
+                    st.drop_ended_topic(topic)
+                else:
+                    rec["retry_at"] = now + RETRY_AFTER
+                    st.put_ended_topic(rec)
+                continue
+        except Exception:
+            continue
+        st.set_closed_topic(topic, session_id=rec.get("session_id"), chat_id=chat, closed_at=now)
+        st.drop_ended_topic(topic)
+
+
+def _delete_closed_topics(st, api, project, now):
+    after = getattr(project, "topic_delete_after_seconds", None)
+    if router._int(after) is None or after < 0:
+        return  # never delete
+    calls = 0
+    for key, info in st.closed_topics().items():
+        topic = router._int(info.get("topic_id")) or _intkey(key)
+        closed_at = _num(info.get("closed_at"))
+        chat = info.get("chat_id") if router._int(info.get("chat_id")) is not None             else getattr(project, "chat_id", None)
+        if info.get("deleted") or info.get("kept") or topic is None or closed_at is None                 or chat is None or now - closed_at < after or (_num(info.get("retry_at")) or 0) > now:
+            continue
+        if _in_use(st, topic):  # resumed, not yet reopened: never delete a topic in use
+            continue
+        if calls >= TOPICS_PER_SWEEP:
+            break
+        calls += 1
+        try:
+            api.call("deleteForumTopic", chat_id=chat, message_thread_id=topic)
+        except TelegramError as e:
+            if not _topic_error(e):
+                if now - closed_at - after >= DELETE_GIVE_UP:
+                    st.set_closed_topic(topic, kept=True)  # give up: it stays closed
+                else:
+                    st.set_closed_topic(topic, retry_at=now + RETRY_AFTER)
+                continue
+        except Exception:
+            continue
+        st.set_closed_topic(topic, deleted=True, deleted_at=now)
+
+
+def _intkey(k):
+    try:
+        return int(k)
+    except (TypeError, ValueError):
+        return None
 
 
 class BotWorker(threading.Thread):
