@@ -581,8 +581,12 @@ def main(stdin_text, env, api_factory=_default_api, proc_info=None):
             _notify(st, project, p, sid, env, proc_pair, cur_id, api_factory, t0)
         elif event == "UserPromptSubmit":
             _close_main(st, sid)
-            st.update_session(sid, turn_started_at=time.time(), turn_had_card=False,
-                              telegram_delivered_at=None)  # a terminal turn
+            s = st.get_session(sid)
+            # A message queued while Claude works fires this again mid-turn; the
+            # turn (cleared by Stop) is still the same one, so keep its fields.
+            if not (isinstance(s, dict) and _num(s.get("turn_started_at")) is not None):
+                st.update_session(sid, turn_started_at=time.time(), turn_had_card=False,
+                                  telegram_delivered_at=None)  # a terminal turn
         elif event in ("PostToolUse", "PostToolUseFailure"):
             _tool_done(st, p, sid)
         elif event == "SessionEnd":

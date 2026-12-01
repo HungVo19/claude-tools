@@ -392,6 +392,20 @@ class FinishedRuleTests(unittest.TestCase):
         self.assertIsNone(self.st.get_session(sid).get("turn_started_at"))
         self.assertEqual(stop(sid).calls, [])  # the next quiet turn stays quiet
 
+    def test_prompt_queued_mid_turn_keeps_the_turn(self):
+        # A message typed while Claude works fires UserPromptSubmit again when
+        # Claude picks it up; it is the same turn, ended by one Stop.
+        sid = self.session()
+        run(make_payload("UserPromptSubmit", session_id=sid))
+        self.st.update_session(sid, turn_started_at=time.time() - 61, turn_had_card=True,
+                               telegram_delivered_at=time.time() - 30)
+        run(make_payload("UserPromptSubmit", session_id=sid))
+        s = self.st.get_session(sid)
+        self.assertLess(s["turn_started_at"], time.time() - 60)
+        self.assertTrue(s["turn_had_card"])
+        self.assertIsNotNone(s["telegram_delivered_at"])
+        self.assertEqual(len(self.finished(stop(sid))), 1)
+
     def test_user_prompt_resets_card_flag(self):
         sid = self.session()
         self.st.update_session(sid, turn_had_card=True)

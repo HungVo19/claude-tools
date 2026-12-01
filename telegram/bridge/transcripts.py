@@ -327,7 +327,20 @@ _ID_RE = re.compile(r"<task-id>\s*([^<\s]+)\s*</task-id>")
 _STATUS_RE = re.compile(r"<status>\s*(\w+)\s*</status>")
 # An agent that stops while its own background work runs notifies "completed"
 # with this in its note, then notifies again when it really finishes.
+_STOPPED = "Successfully stopped task"  # TaskStop's result message
 _INTERIM_RE = re.compile(r"background work of its own still running|waiting on its own background", re.I)
+
+
+def _stopped(r):
+    """The task id a TaskStop tool result stopped, or None. A stopped task gets
+    no <task-notification>, only this result."""
+    res = r.get("toolUseResult")
+    if not isinstance(res, dict):
+        return None
+    tid, msg = res.get("task_id"), res.get("message")
+    if isinstance(tid, str) and tid and isinstance(msg, str) and msg.startswith(_STOPPED):
+        return tid
+    return None
 
 
 def _launched(r, since):
@@ -354,7 +367,7 @@ def _launched(r, since):
 def background_running(path, since=None):
     """True when the transcript's last BG_TAIL_BYTES show a background agent or
     shell launched (at or after `since`, unix seconds) with no final
-    <task-notification> yet: the session is idle at the prompt but not done.
+    <task-notification> and no TaskStop yet: the session is idle at the prompt but not done.
     A launch before the window is missed (the nudge is sent, as before); any
     error is False."""
     if not isinstance(path, str) or not path:
@@ -378,6 +391,11 @@ def background_running(path, since=None):
             if tid:
                 launched.add(tid)
                 running.add(tid)
+        if launched and _STOPPED.encode() in raw:
+            r = _parse_line(raw)
+            tid = _stopped(r) if r is not None else None
+            if tid:
+                running.discard(tid)
         if launched and b"<task-notification>" in raw:
             text = raw.decode("utf-8", "replace").replace("\n", "\n")
             for note in _NOTE_RE.findall(text):

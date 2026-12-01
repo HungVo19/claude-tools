@@ -26,6 +26,16 @@ def done(tid, status="completed", interim=False):
     return {"type": "queue-operation", "operation": "enqueue", "content": content}
 
 
+def task_stop(tid):
+    """A TaskStop tool result: a stopped task gets no <task-notification>."""
+    msg = "Successfully stopped task: %s (sleep 999)" % tid
+    return {"type": "user", "timestamp": "2026-12-01T04:41:00.000Z",
+            "message": {"role": "user", "content": [
+                {"type": "tool_result", "content": json.dumps({"message": msg})}]},
+            "toolUseResult": {"message": msg, "task_id": tid, "task_type": "local_bash",
+                              "command": "sleep 999"}}
+
+
 class BackgroundRunningTests(unittest.TestCase):
     def write(self, records, junk=False):
         fd, path = tempfile.mkstemp(suffix=".jsonl")
@@ -46,6 +56,14 @@ class BackgroundRunningTests(unittest.TestCase):
     def test_finished_tasks_do_not_count(self):
         recs = [launch_agent("a1"), launch_bash("b1"), done("a1"), done("b1", "killed")]
         self.assertFalse(transcripts.background_running(self.write(recs)))
+
+    def test_task_stopped_by_taskstop_does_not_count(self):
+        recs = [launch_bash("b1"), launch_agent("a1"), task_stop("b1"), task_stop("a1")]
+        self.assertFalse(transcripts.background_running(self.write(recs)))
+
+    def test_taskstop_of_another_task_keeps_it_running(self):
+        recs = [launch_bash("b1"), task_stop("b2")]
+        self.assertTrue(transcripts.background_running(self.write(recs)))
 
     def test_one_of_two_still_running(self):
         recs = [launch_agent("a1"), launch_agent("a2"), done("a1")]
