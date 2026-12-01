@@ -222,11 +222,13 @@ class BotWorkerTests(unittest.TestCase):
                                  watchdog=5)
             w.start()
             try:
+                def sent():
+                    return any(m == "sendMessage" and p.get("text") == "queued text"
+                               for m, p in list(api.calls))
+                # the item is removed only after the send returns: wait for both
                 self.assertTrue(self.wait_until(
-                    lambda: any(m == "sendMessage" and p.get("text") == "queued text"
-                                for m, p in list(api.calls)), limit=5.0))
+                    lambda: sent() and outbox.pending(st) == [], limit=5.0))
                 self.assertTrue(w.lk.held)
-                self.assertEqual(outbox.pending(st), [])
             finally:
                 stop.set()
                 w.join(3)
@@ -236,6 +238,48 @@ class BotWorkerTests(unittest.TestCase):
             snd.join(3)
             self.assertFalse(snd.is_alive())
             self.assertTrue(snd.stop.is_set())
+
+    def test_no_second_sender_while_a_stopped_one_is_alive(self):
+        made = []
+
+        class StubSender:
+            """Stays alive, even once stopped, until the test releases it."""
+
+            def __init__(self, st, project_fn, api_factory, lk, stop, **kw):
+                self.stop, self.go = stop, threading.Event()
+                self._t = threading.Thread(target=self.go.wait, daemon=True)
+                made.append(self)
+
+            def start(self):
+                self._t.start()
+
+            def is_alive(self):
+                return self._t.is_alive()
+
+        with temp_data_dir(), mock.patch.object(leader.sender, "Sender", StubSender):
+            project, cfg, st = setup()
+            w = leader.BotWorker(project, lambda: cfg, threading.Event(),
+                                 api_factory=lambda t: FakeApi())
+            try:
+                w._start_sender()
+                self.assertEqual(len(made), 1)
+                w._start_sender()  # alive and running: kept
+                self.assertEqual(len(made), 1)
+                w._stop_sender()
+                self.assertTrue(made[0].stop.is_set())
+                self.assertTrue(made[0].is_alive())
+                w._start_sender()  # stopped but still finishing: no second one
+                self.assertEqual(len(made), 1)
+                made[0].go.set()
+                made[0]._t.join(3)
+                w._start_sender()  # the old one has exited: a new one starts
+                self.assertEqual(len(made), 2)
+                self.assertIs(w._sender, made[1])
+                self.assertFalse(made[1].stop.is_set())
+            finally:
+                for m in made:
+                    m.go.set()
+                    m._t.join(3)
 
     def run_worker(self, project, loader, api, ticks=40, until=None):
         """Runs a worker with a fake clock (every tick is a config reload) and a
