@@ -59,12 +59,6 @@ def _close_and_edit(st, sid, card_id, outcome):
     _put(st, "card_edit", sid, card_id=card_id, outcome=str(outcome))
 
 
-def _unposted(st, card_id):
-    """True only when the card reads fine and has no message_id (a failed read is not)."""
-    c = st.get_card(card_id)
-    return isinstance(c, dict) and c.get("message_id") is None
-
-
 def wait_for_answer(st, card_id, deadline, session, clock=time.monotonic, sleep=time.sleep,
                     post_wait_until=None):
     """The claim dict, or None when the card closed, claude or its session went
@@ -136,14 +130,28 @@ def handle_permission(payload, project, st, session, now=time.time, clock=time.m
             return ""
         post_wait_until = clock() + POST_WAIT
 
-        answer = wait_for_answer(st, card_id, deadline, session, clock=clock, sleep=sleep,
-                                 post_wait_until=post_wait_until)
+        while True:
+            answer = wait_for_answer(st, card_id, deadline, session, clock=clock, sleep=sleep,
+                                     post_wait_until=post_wait_until)
+            if (answer is not None or post_wait_until is None or clock() < post_wait_until
+                    or st.is_closed(card_id)):
+                break
+            c = st.get_card(card_id)
+            if not isinstance(c, dict):
+                break  # unreadable: the usual outcomes below
+            if c.get("message_id") is not None:
+                post_wait_until = None  # posted just after the check: wait on, no limit
+                continue
+            if not st.close_card(card_id, "not sent"):  # closed meanwhile: show that
+                _close_and_edit(st, sid, card_id, "answered at the terminal")
+                return ""
+            # The sender writes message_id, then checks is_closed; we closed, then
+            # read: whichever order they ran in, one side sees the other.
+            c = st.get_card(card_id)
+            if isinstance(c, dict) and c.get("message_id") is not None:
+                _put(st, "card_edit", sid, card_id=card_id, outcome="not sent")
+            return ""  # otherwise nothing was posted, nothing to edit
         if answer is None:
-            if (clock() >= post_wait_until and not st.is_closed(card_id)
-                    and _unposted(st, card_id)):
-                if not st.close_card(card_id, "not sent"):  # closed meanwhile: show that
-                    _close_and_edit(st, sid, card_id, "answered at the terminal")
-                return ""  # nothing posted, nothing to edit
             outcome = "expired" if clock() >= deadline else "answered at the terminal"
             _close_and_edit(st, sid, card_id, outcome)
             return ""

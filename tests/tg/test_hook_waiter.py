@@ -7,7 +7,7 @@ from unittest import mock
 
 import hook
 from bridge import cards, config, decisions, outbox, paths, proc, state, waiter
-from tests.tg.fakes import make_payload, temp_data_dir  # noqa: F401
+from tests.tg.fakes import temp_data_dir
 
 FIX = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures")
 ME = (os.getpid(), proc.start_time(os.getpid()))
@@ -185,6 +185,45 @@ class OutboxWaiterTests(unittest.TestCase):
                              {"behavior": "allow"})
             self.assertEqual(t.n, 400)  # 200 s: well past POST_WAIT
 
+    def test_card_posted_during_not_sent_close_gets_an_edit(self):
+        # the sender writes message_id between the waiter's read and its close:
+        # its is_closed() check saw an open card, so the waiter must queue the edit
+        with temp_data_dir():
+            project, st, session = setup()
+            real_close = st.close_card
+
+            def close(cid, outcome):
+                if outcome == "not sent":
+                    st.update_card(cid, message_id=555, chat_id=77)
+                return real_close(cid, outcome)
+            st.close_card = close
+            out = run_waiter(fixture("permission_bash.json"), project, st, session, Ticker())
+            self.assertEqual(out, "")
+            self.assertEqual(only_card(st)["outcome"], "not sent")
+            self.assertEqual(edit_outcomes(st), ["not sent"])
+
+    def test_card_posted_just_after_post_wait_keeps_waiting(self):
+        with temp_data_dir():
+            project, st, session = setup()
+            real_wait = waiter.wait_for_answer
+            calls = []
+
+            def wait(*a, **k):
+                got = real_wait(*a, **k)
+                calls.append(k.get("post_wait_until"))
+                if len(calls) == 1:  # gave up on an unposted card; the sender posts now
+                    st.update_card(only_card(st)["card_id"], message_id=555, chat_id=77)
+                    st.write_claim(only_card(st)["card_id"], ALLOW)
+                return got
+            with mock.patch.object(waiter, "wait_for_answer", wait):
+                out = run_waiter(fixture("permission_bash.json"), project, st, session, Ticker())
+            self.assertEqual(json.loads(out)["hookSpecificOutput"]["decision"],
+                             {"behavior": "allow"})
+            self.assertEqual(len(calls), 2)
+            self.assertIsNone(calls[1])  # the second wait has no post-wait limit
+            self.assertEqual(only_card(st)["outcome"], "allowed")
+            self.assertEqual(edit_outcomes(st), ["allowed"])
+
     def test_waiter_makes_no_api_calls(self):
         with temp_data_dir():
             _, st, _ = setup()
@@ -217,6 +256,7 @@ class WaiterTests(unittest.TestCase):
     def test_waiter_returns_claim(self):
         with temp_data_dir():
             project, st, session = setup()
+            session["transcript_path"] = "D:/x/s1.jsonl"
             p = fixture("permission_bash.json")
             t = Ticker(claim_on(st, 1, ALLOW))
             out = run_waiter(p, project, st, session, t)
@@ -229,7 +269,7 @@ class WaiterTests(unittest.TestCase):
             self.assertEqual(item["card_id"], card["card_id"])
             self.assertEqual(item["topic_id"], 31)
             self.assertEqual(item["label"], "t")
-            self.assertIn("transcript_path", item)
+            self.assertEqual(item["transcript_path"], "D:/x/s1.jsonl")
             self.assertIn("npm test", item["text"])
             self.assertIn("inline_keyboard", item["markup"])
             self.assertEqual(edit["kind"], "card_edit")
