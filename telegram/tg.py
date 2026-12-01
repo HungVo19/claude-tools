@@ -297,7 +297,8 @@ def _leader_state(st, now, waiting):
     if not isinstance(d, dict):
         return "none"
     try:
-        alive = proc.is_alive(d.get("pid"), d.get("start"))             and now - float(d.get("last_poll")) <= LEADER_FRESH
+        alive = (proc.is_alive(d.get("pid"), d.get("start"))
+                 and now - float(d.get("last_poll")) <= LEADER_FRESH)
     except (TypeError, ValueError):
         alive = False
     if not alive:

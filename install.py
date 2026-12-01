@@ -637,6 +637,8 @@ def _tree_digest(root: Path) -> "dict | None":
     out = {}
     for p in sorted(root.rglob("*")):
         try:
+            if "__pycache__" in p.parts or p.suffix == ".pyc":
+                continue  # written by running hooks and monitors; copy_tree never copies them
             if p.is_file():
                 out[p.relative_to(root).as_posix()] = hashlib.sha256(p.read_bytes()).hexdigest()
         except OSError:

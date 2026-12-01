@@ -302,6 +302,7 @@ class OtherCommands(Base):
         self.assertEqual(self.run_main([]), 2)
         self.assertEqual(self.run_main(["bogus"]), 2)
 
+
 class StatusCommand(Base):
     def setUp(self):
         super().setUp()
@@ -373,6 +374,14 @@ class StatusCommand(Base):
         self.assertIn("proj:", self.text())
         self.assertEqual(self.run_main(["status", "x"]), 2)
         self.assertIn("status", tg.USAGE)
+
+    def test_status_corrupt_leader_still_prints(self):
+        self.st.dir.mkdir(parents=True, exist_ok=True)
+        leader = self.st.dir / "leader.json"
+        for body in ("[1, 2]", "{not json", json.dumps({"pid": os.getpid(), "start": 1,
+                                                       "last_poll": "garbage"})):
+            leader.write_text(body, encoding="utf-8")
+            self.assertIn("proj: leader none", self.status())
 
     def test_status_no_projects(self):
         config.save(config.Config(42, {}))

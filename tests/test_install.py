@@ -50,6 +50,15 @@ class InstallTest(_StubCheck, unittest.TestCase):
         self.assertEqual(r3.returncode, 0, r3.stderr)
         self.assertIn(self.RESTART_NOTE, r3.stdout)
 
+    def test_install_ignores_pycache_for_restart_note(self):
+        run_install(self.home, "telegram")
+        pyc = self.home / ".claude-tools" / "telegram" / "bridge" / "__pycache__" / "x.pyc"
+        pyc.parent.mkdir(parents=True, exist_ok=True)
+        pyc.write_bytes(b"junk")
+        r = run_install(self.home, "telegram")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn(self.RESTART_NOTE, r.stdout)
+
     def test_install_twice_reports_no_change(self):
         r1 = run_install(self.home, "telegram")
         self.assertEqual(r1.returncode, 0, r1.stderr)
