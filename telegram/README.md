@@ -27,6 +27,8 @@ All 42 tests pass. The redirect now keeps the ?next= parameter…
 
 ## Setup
 
+New to this? [SETUP-GUIDE.md](SETUP-GUIDE.md) walks through it step by step, for sharing with anyone.
+
 1. **Create a bot.** In Telegram, open [@BotFather](https://t.me/BotFather), send `/newbot`, and pick a name. BotFather replies with a token like `123456789:AA…`. Use one bot per project.
 2. **Install.** From this repo:
 
