@@ -10,7 +10,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent
 SKIP_DIRS = {".git", "dist", "__pycache__", "telegram-data"}
-SKIP_NAMES = {"usage-cache.json", "projects.json", "backup.json", ".credentials.json"}
+SKIP_NAMES = {"usage-cache.json", "projects.json", "backup.json", ".credentials.json", "CLAUDE.local.md"}
 
 
 def build(out=None, root=None):

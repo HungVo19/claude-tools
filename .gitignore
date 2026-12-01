@@ -8,3 +8,4 @@ telegram-data/
 backup.json
 .credentials.json
 *.env
+CLAUDE.local.md
