@@ -81,7 +81,7 @@ Send text in a session's topic and it goes to that session. You can also reply t
 ## When messages arrive
 
 - **Finished** is sent only when it is worth a look: the turn took 60 s or more, it needed a card, or it was started from Telegram. Quick turns at the terminal stay quiet.
-- **Still waiting** is a nudge when Claude Code reports a session idle at the prompt. At most one every 30 minutes per session, and none while a card is open.
+- **Still waiting** is a nudge when Claude Code reports a session idle at the prompt. At most one every 30 minutes per session, none while a card is open, and none while the session's background agents or shell commands are still running (it will wake up on its own when they finish).
 - **One topic per session.** It is created on the first message, named after the conversation (its title, or the AI-generated one), and renamed as the title changes. When the session ends, the topic gets "⏹ Session ended" and is closed. It is deleted 24 h later. Resuming the conversation reopens its topic.
 
 ## Settings

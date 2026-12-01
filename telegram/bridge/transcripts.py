@@ -18,6 +18,7 @@ import os
 import re
 import time
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 
 from . import accounts, cards, paths
@@ -315,3 +316,76 @@ def age(mtime, now):
     if s < 86400:
         return "%d h ago" % (s // 3600)
     return "%d d ago" % (s // 86400)
+
+
+# ---------- background tasks (the idle nudge) ----------
+
+BG_TAIL_BYTES = 4 * 1024 * 1024
+_FINAL = {"completed", "failed", "killed", "stopped"}
+_NOTE_RE = re.compile(r"<task-notification>(.*?)</task-notification>", re.S)
+_ID_RE = re.compile(r"<task-id>\s*([^<\s]+)\s*</task-id>")
+_STATUS_RE = re.compile(r"<status>\s*(\w+)\s*</status>")
+# An agent that stops while its own background work runs notifies "completed"
+# with this in its note, then notifies again when it really finishes.
+_INTERIM_RE = re.compile(r"background work of its own still running|waiting on its own background", re.I)
+
+
+def _launched(r, since):
+    """The background task id a transcript record launched, or None."""
+    res = r.get("toolUseResult")
+    if not isinstance(res, dict):
+        return None
+    if res.get("status") == "async_launched":
+        tid = res.get("agentId")
+    else:
+        tid = res.get("backgroundTaskId")
+    if not isinstance(tid, str) or not tid:
+        return None
+    if since is not None:
+        ts = r.get("timestamp")
+        try:
+            if datetime.fromisoformat(ts.replace("Z", "+00:00")).timestamp() < since:
+                return None  # launched by an earlier claude process, which took it down
+        except (AttributeError, TypeError, ValueError):
+            pass
+    return tid
+
+
+def background_running(path, since=None):
+    """True when the transcript's last BG_TAIL_BYTES show a background agent or
+    shell launched (at or after `since`, unix seconds) with no final
+    <task-notification> yet: the session is idle at the prompt but not done.
+    A launch before the window is missed (the nudge is sent, as before); any
+    error is False."""
+    if not isinstance(path, str) or not path:
+        return False
+    try:
+        size = os.path.getsize(path)
+        start = max(0, size - BG_TAIL_BYTES)
+        with open(path, "rb") as f:
+            f.seek(start)
+            data = f.read(BG_TAIL_BYTES)
+    except (OSError, ValueError):
+        return False
+    lines = data.split(b"\n")
+    if start > 0:
+        lines = lines[1:]
+    launched, running = set(), set()
+    for raw in lines:
+        if b"async_launched" in raw or b"backgroundTaskId" in raw:
+            r = _parse_line(raw)
+            tid = _launched(r, since) if r is not None else None
+            if tid:
+                launched.add(tid)
+                running.add(tid)
+        if launched and b"<task-notification>" in raw:
+            text = raw.decode("utf-8", "replace").replace("\n", "\n")
+            for note in _NOTE_RE.findall(text):
+                tid, status = _ID_RE.search(note), _STATUS_RE.search(note)
+                if not tid or tid.group(1) not in launched:
+                    continue
+                if status and status.group(1) in _FINAL and not _INTERIM_RE.search(note):
+                    running.discard(tid.group(1))
+                else:
+                    running.add(tid.group(1))  # paused, or a progress report
+    return bool(running)

@@ -419,6 +419,15 @@ def _network(fn, deadline):
     t.join(max(0.0, deadline - time.time()))
 
 
+def _background_running(s, p):
+    """True when the session's transcript shows a background agent or shell still
+    running, launched by the current claude process (claude_start is a FILETIME)."""
+    start = s.get("claude_start")
+    since = start / 1e7 - 11644473600 if isinstance(start, int) and start > 0 else None
+    tpath = p.get("transcript_path") or s.get("transcript_path")
+    return transcripts.background_running(tpath, since=since)
+
+
 def _notify(st, project, p, sid, env, proc_pair, cur_id, api_factory, t0):
     event = p.get("hook_event_name")
     if event == "Stop":
@@ -436,6 +445,8 @@ def _notify(st, project, p, sid, env, proc_pair, cur_id, api_factory, t0):
         if muted or st.open_cards(sid, main_only=True) or \
                 time.time() - (s.get("last_nudge") or 0) < NUDGE_INTERVAL:
             return
+        if p.get("notification_type") == "idle_prompt" and _background_running(s, p):
+            return  # idle at the prompt, but its background agents will wake it
         s["last_nudge"] = now
         st.update_session(sid, last_nudge=now)
         msg = p.get("message")

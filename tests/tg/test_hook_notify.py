@@ -302,6 +302,30 @@ class HookTests(_AlwaysFinished):
             _, api = run(make_payload("Notification", session_id=sid, message="idle"))
             self.assertEqual(api.calls, [])
 
+    def test_idle_nudge_skipped_while_background_tasks_run(self):
+        with temp_data_dir():
+            st = setup_project()
+            p = make_payload("SessionStart")
+            run(p)
+            sid = p["session_id"]
+            idle = dict(notification_type="idle_prompt", message="Claude is waiting for your input")
+            with unittest.mock.patch.object(hook.transcripts, "background_running",
+                                            return_value=True):
+                _, api = run(make_payload("Notification", session_id=sid, **idle))
+                self.assertEqual(api.calls, [])
+                self.assertFalse(st.get_session(sid).get("last_nudge"))
+                # any other kind of notification still nudges
+                _, api = run(make_payload("Notification", session_id=sid,
+                                          notification_type="elicitation_dialog", message="?"))
+                self.assertEqual(len([c for c in api.calls if c[0] == "sendMessage"]), 1)
+            s = st.get_session(sid)
+            s["last_nudge"] = 0
+            st.put_session(s)
+            with unittest.mock.patch.object(hook.transcripts, "background_running",
+                                            return_value=False):
+                _, api = run(make_payload("Notification", session_id=sid, **idle))
+                self.assertEqual(len([c for c in api.calls if c[0] == "sendMessage"]), 1)
+
     def test_session_end(self):
         with temp_data_dir():
             st = setup_project()
