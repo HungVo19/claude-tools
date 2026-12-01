@@ -106,7 +106,7 @@ class CardsTest(unittest.TestCase):
 
     def test_finished_text(self):
         t, m = cards.finished_text("proj", "done token=abc")
-        self.assertTrue(t.startswith("✅ Finished — proj\n\n"))
+        self.assertTrue(t.startswith("💬 Claude replied — proj\n\n"))
         self.assertNotIn("abc", t)
         self.assertIsNone(m)
         t, m = cards.finished_text("p", "x" * 9000)

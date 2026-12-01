@@ -349,7 +349,7 @@ def finished_parts(label, last_message, ref=None):
     and `rest` is the middle, for "Show more". `options` is find_options() of
     the reply. Buttons (one per option, then "Show more") need a `ref` to be
     kept under."""
-    prefix = _clean("✅ Finished — %s\n\n" % _clean(label)[:200])
+    prefix = _clean("💬 Claude replied — %s\n\n" % _clean(label)[:200])
     flat = flatten(redact(_clean(last_message)[:REDACT_INPUT_MAX]))
     options = find_options(flat)
     room = max(0, min(BODY_LIMIT, MAX_TEXT - _u16(prefix)))

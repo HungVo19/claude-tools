@@ -977,7 +977,7 @@ class HeldFinishedTests(unittest.TestCase):
         api = self.idle(FakeApi(responses={"sendMessage": [{"message_id": 700}]}))
         sent = self.sends(api)
         self.assertEqual(len(sent), 1)
-        self.assertTrue(sent[0]["text"].startswith("✅ Finished"))
+        self.assertTrue(sent[0]["text"].startswith("💬 Claude replied"))
         self.assertIn("the answer", sent[0]["text"])
         self.assertNotIn("Still waiting", sent[0]["text"])
         self.assertEqual(sent[0]["message_thread_id"], 31)

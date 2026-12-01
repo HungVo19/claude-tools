@@ -98,7 +98,7 @@ class FindOptionsTests(unittest.TestCase):
 class FinishedPartsTests(unittest.TestCase):
     def test_short_reply_is_flattened(self):
         text, markup, rest, opts = cards.finished_parts("p", "## Done\n**All** tests pass", REF)
-        self.assertEqual(text, "✅ Finished — p\n\nDone\nAll tests pass")
+        self.assertEqual(text, "💬 Claude replied — p\n\nDone\nAll tests pass")
         self.assertIsNone(markup)
         self.assertEqual((rest, opts), ("", []))
 

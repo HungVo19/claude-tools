@@ -4,7 +4,7 @@ Runs your Claude Code sessions from your phone. Each project gets its own Telegr
 
 ## What it does
 
-- **Notifications:** "Finished" when a turn is done (with Claude's last message), and "still waiting" when a session sits idle at the prompt.
+- **Notifications:** "Claude replied" when a turn ends (with Claude's last message, whether it reports work done or asks you something), and "still waiting" when a session sits idle at the prompt.
 - **Cards:** permission requests, questions and plans arrive as messages with buttons. Your tap answers Claude exactly as if you had answered at the terminal.
 - **Free text:** text you send in a session's topic reaches that session as your own instruction, and starts a turn when it is idle.
 - **Commands:** start a new session, continue or resume an earlier conversation, list open sessions, mute.
@@ -20,7 +20,7 @@ npm test -- --watch=false
   [ Allow ]  [ Always allow Bash(npm test:*) in this project (local) ]
   [ Deny ]  [ Deny with note ]
 
-✅ Finished — Fix the login redirect
+💬 Claude replied — Fix the login redirect
 
 All 42 tests pass. The redirect now keeps the ?next= parameter…
 ```
@@ -74,13 +74,13 @@ Send text in a session's topic and it goes to that session. You can also reply t
 | `/continue [text]` | Finds the newest conversation that isn't open now and asks you to confirm (**Continue** / **Cancel**); then reopens it and sends it the text |
 | `/resume` | Lists earlier conversations (five at a time, **More ▸** for the next) and reopens the one you pick, under the account that ran it |
 | `/sessions` | Lists the open sessions |
-| `/mute` | In a session's topic: no more Finished or waiting messages from that session. In General: from every session of the project. Cards still come through |
+| `/mute` | In a session's topic: no more reply or waiting messages from that session. In General: from every session of the project. Cards still come through |
 | `/unmute` | Undoes `/mute` (send it in the same place) |
 | `/help` | The command list |
 
 ## When messages arrive
 
-- **Finished** is sent only when it is worth a look: the turn took 60 s or more, it needed a card, or it was started from Telegram. Quick turns at the terminal stay quiet.
+- **Claude replied** is sent only when it is worth a look: the turn took 60 s or more, it needed a card, or it was started from Telegram. A quick turn at the terminal stays quiet, but its reply is kept: if Claude Code then reports the session idle (nobody answered at the terminal), that reply is sent instead of "Still waiting". A new prompt at the terminal drops it.
   - Claude's Markdown is turned into plain text that reads well on a phone: tables become lines, heading marks, bold and backticks go, code is indented.
   - A long reply shows its start and its end (where the conclusion and any question are), about 3,500 characters in all. **Show more** sends the part in between (for a day).
   - When the reply ends by offering a numbered choice ("Which approach? 1. … 2. …"), each option gets a button. A tap sends that option to the session, as if you had typed "2. Write-through to disk". The buttons work once; a plain list of what was done gets none.
@@ -93,7 +93,7 @@ Send text in a session's topic and it goes to that session. You can also reply t
 
 | Key | Default | Meaning |
 |---|---|---|
-| `finished_min_seconds` | `60` | Shortest turn (in seconds) that sends Finished. `0` sends it after every turn |
+| `finished_min_seconds` | `60` | Shortest turn (in seconds) that sends its reply right away (a shorter one waits for the idle nudge). `0` sends it after every turn |
 | `topic_delete_after_seconds` | `86400` | How long a closed topic is kept before it is deleted. `0` deletes it as soon as it is closed; a negative number or `null` never deletes it |
 
 ```json

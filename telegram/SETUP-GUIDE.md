@@ -140,10 +140,10 @@ Tapping a button is exactly like answering in the terminal. If you answer at the
 | `/continue` | Reopens your most recent conversation |
 | `/resume` | Pick an older conversation to reopen |
 | `/sessions` | Lists open sessions |
-| `/mute` / `/unmute` | Stops / restarts "Finished" and "waiting" messages (permission cards still come) |
+| `/mute` / `/unmute` | Stops / restarts "Claude replied" and "waiting" messages (permission cards still come) |
 | `/help` | Shows the command list |
 
-**When do messages arrive?** "Finished" is only sent for tasks that took 60 seconds or more, needed your answer, or were started from Telegram. Quick tasks stay quiet.
+**When do messages arrive?** "Claude replied" is sent right away for tasks that took 60 seconds or more, needed your answer, or were started from Telegram. For a quick task it is sent only if you leave it unanswered at the terminal for about a minute.
 
 ---
 
