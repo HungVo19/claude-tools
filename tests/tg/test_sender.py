@@ -313,6 +313,145 @@ class SenderTests(unittest.TestCase):
         self.assertEqual(len(outbox.pending(st)), 1)
 
 
+class DeliveryTests(unittest.TestCase):
+    """How queued items reach Telegram: topic creation, recovery and the
+    topics-unsupported cache. Moved from the hook tests (test_hook_notify,
+    test_review_fixes.TopicGoneTests) when the hooks stopped sending."""
+
+    def setUp(self):
+        self.tmp = self.enterContext(temp_data_dir())
+        self.st, self.project = setup_project()
+        self.now = time.time()
+        self.enterContext(mock.patch.object(blog, "log", lambda line: None))
+
+    def drain(self, api):
+        sender.run_once(self.st, self.project, api, time.time())
+        return api
+
+    def test_finished_creates_missing_topic_then_sends(self):
+        st = self.st
+        add_session(st, "s1")
+        outbox.put(st, "finished", "s1", text="all done", topic_id=None)
+        api = self.drain(FakeApi(responses={"createForumTopic": [{"message_thread_id": 31}]}))
+        self.assertEqual([c[0] for c in api.calls], ["createForumTopic", "sendMessage"])
+        self.assertEqual(api.calls[1][1]["message_thread_id"], 31)
+        self.assertEqual(api.calls[1][1]["chat_id"], 77)
+        self.assertIn("all done", api.calls[1][1]["text"])
+        self.assertEqual(st.get_session("s1")["topic_id"], 31)
+
+    def test_hook_finished_item_delivered_and_recorded_for_replies(self):
+        import json
+        import hook
+        from tests.tg.fakes import make_payload
+        st = self.st
+        p = make_payload("SessionStart", source="startup")
+        hook.main(json.dumps(p), {"CLAUDE_CONFIG_DIR": os.getcwd()},
+                  api_factory=lambda t: FakeApi(), proc_info=(4242, 1000))
+        sid = p["session_id"]
+        st.update_session(sid, telegram_delivered_at=time.time())  # a Finished is wanted
+        hook.main(json.dumps(make_payload("Stop", session_id=sid, last_assistant_message="ok")),
+                  {"CLAUDE_CONFIG_DIR": os.getcwd()}, api_factory=lambda t: FakeApi(),
+                  proc_info=(4242, 1000))
+        api = self.drain(FakeApi(responses={"createForumTopic": [{"message_thread_id": 31}],
+                                            "sendMessage": [{"message_id": 555}]}))
+        self.assertEqual([c[0] for c in api.calls], ["createForumTopic", "sendMessage"])
+        self.assertIn("ok", api.calls[1][1]["text"])
+        self.assertEqual(st.get_record("msgmap", "555"), {"session_id": sid})
+        self.assertEqual(outbox.pending(st), [])
+
+    def test_nudge_is_not_recorded_as_finished(self):
+        st = self.st
+        add_session(st, "s1", topic=31)
+        outbox.put(st, "nudge", "s1", text="hi", topic_id=31)
+        self.drain(FakeApi(responses={"sendMessage": [{"message_id": 556}]}))
+        self.assertIsNone(st.get_record("msgmap", "556"))
+
+    def test_transport_failure_on_topic_skips_send(self):
+        st = self.st
+        add_session(st, "s1")
+        outbox.put(st, "finished", "s1", text="x", topic_id=None)
+        api = self.drain(FakeApi(responses={"createForumTopic": [TelegramError("net")]}))
+        self.assertEqual([c[0] for c in api.calls], ["createForumTopic"])
+        self.assertEqual(len(outbox.pending(st)), 1)  # retried later, not lost
+
+    def test_topics_unsupported_is_cached(self):
+        st = self.st
+        add_session(st, "s1")
+        outbox.put(st, "finished", "s1", text="x", topic_id=None)
+        api = self.drain(FakeApi(responses={"createForumTopic": [
+            TelegramError("Bad Request: the chat is not a forum", 400)]}))
+        self.assertEqual([c[0] for c in api.calls], ["createForumTopic", "sendMessage"])
+        self.assertIsNone(api.calls[1][1]["message_thread_id"])
+        outbox.put(st, "finished", "s1", text="y", topic_id=None)
+        api2 = self.drain(FakeApi())
+        self.assertEqual([c[0] for c in api2.calls], ["sendMessage"])
+
+    def _create_fails(self, err):
+        add_session(self.st, "s1")
+        outbox.put(self.st, "finished", "s1", text="x", topic_id=None)
+        return self.drain(FakeApi(responses={"createForumTopic": [err]}))
+
+    def test_unrelated_errors_do_not_poison_cache(self):
+        for err in [TelegramError("Unauthorized", 401),
+                    TelegramError("Forbidden: bot was kicked from the chat", 403),
+                    TelegramError("Telegram returned an invalid response (HTTP 407)", 407),
+                    TelegramError("Bad Request: chat not found", 400)]:
+            with self.subTest(err=str(err)), temp_data_dir():
+                self.st, self.project = setup_project()
+                api = self._create_fails(err)
+                self.assertEqual([c[0] for c in api.calls], ["createForumTopic", "sendMessage"])
+                self.assertFalse((self.st.dir / "topics.json").exists())
+
+    def test_not_a_forum_sets_cache(self):
+        import json
+        self._create_fails(TelegramError("Bad Request: the chat is not a forum", 400))
+        c = json.loads((self.st.dir / "topics.json").read_text())
+        self.assertEqual((c["topics_unsupported"], c["chat_id"]), (True, 77))
+
+    def _cache_then_send(self, **cache):
+        from bridge import fsutil
+        fsutil.atomic_write_json(self.st.dir / "topics.json", dict(topics_unsupported=True, **cache))
+        add_session(self.st, "s1")
+        outbox.put(self.st, "finished", "s1", text="x", topic_id=None)
+        return [c[0] for c in self.drain(FakeApi()).calls]
+
+    def test_cache_ignored_for_other_chat_or_when_old(self):
+        for cache, want in [(dict(chat_id=999, at=time.time()), ["createForumTopic", "sendMessage"]),
+                            (dict(chat_id=77, at=time.time() - 90000),
+                             ["createForumTopic", "sendMessage"]),
+                            (dict(chat_id=77, at=time.time()), ["sendMessage"])]:
+            with self.subTest(cache=cache), temp_data_dir():
+                self.st, self.project = setup_project()
+                self.assertEqual(self._cache_then_send(**cache), want)
+
+    def _gone(self, error):
+        st = self.st
+        add_session(st, "s1", topic=31)
+        outbox.put(st, "finished", "s1", text="hi", topic_id=31)
+        api = self.drain(FakeApi({"sendMessage": [TelegramError(error, 400), {"message_id": 5}],
+                                  "createForumTopic": [{"message_thread_id": 99}]}))
+        return api, st.get_session("s1")
+
+    def test_deleted_topic_replaced_and_message_resent(self):
+        api, s = self._gone("Bad Request: message thread not found")
+        self.assertEqual(s["topic_id"], 99)
+        self.assertEqual([p["message_thread_id"] for p in sends(api)], [31, 99])
+        self.assertEqual(self.st.get_record("msgmap", "5"), {"session_id": "s1"})
+        self.assertEqual(outbox.pending(self.st), [])
+
+    def test_closed_topic_reopened_and_message_resent(self):
+        api, s = self._gone("Bad Request: TOPIC_CLOSED")
+        self.assertIn("reopenForumTopic", [m for m, _ in api.calls])
+        self.assertEqual(s["topic_id"], 31)
+        self.assertEqual(len(sends(api)), 2)
+        self.assertEqual(self.st.get_record("msgmap", "5"), {"session_id": "s1"})
+
+    def test_other_errors_not_retried(self):
+        api, s = self._gone("Bad Request: message is too long")
+        self.assertEqual(len(sends(api)), 1)
+        self.assertEqual(outbox.pending(self.st), [])  # a 400 is dropped, not resent
+
+
 class SenderThreadTests(unittest.TestCase):
     def setUp(self):
         self.tmp = self.enterContext(temp_data_dir())

@@ -19,7 +19,8 @@ import tg
 from bridge import accounts, blog, commands, config, leader, lock, paths, state, telegram_api, transcripts
 from bridge.telegram_api import TelegramError
 from tests.tg.fakes import FakeApi, make_payload, temp_data_dir
-from tests.tg.test_topic_lifecycle import methods, run, setup_project, start, stop_from_telegram
+from tests.tg.test_topic_lifecycle import (drain, due_now, methods, run, setup_project, start,
+                                           stop_from_telegram)
 
 TOKEN = "123456789:" + "A" * 35
 
@@ -261,12 +262,17 @@ class ReopenFailureTests(unittest.TestCase):
                 self.assertIn("31", self.st.closed_topics())
 
     def test_three_failures_in_a_row_send_to_general(self):
+        # The Finished stays queued after a failed reopen; each retry tries again.
         err = TelegramError("Too Many Requests: retry after 5", 429)
-        for n in (1, 2):
-            api = stop_from_telegram(self.st, self.sid, FakeApi(responses={"reopenForumTopic": [err]}))
-            self.assertEqual(methods(api), ["reopenForumTopic"], n)
-            self.assertEqual(self.st.get_session(self.sid)["reopen_failures"], n)
         api = stop_from_telegram(self.st, self.sid, FakeApi(responses={"reopenForumTopic": [err]}))
+        self.assertEqual(methods(api), ["reopenForumTopic"])
+        self.assertEqual(self.st.get_session(self.sid)["reopen_failures"], 1)
+        due_now(self.st)
+        api = drain(FakeApi(responses={"reopenForumTopic": [err]}))
+        self.assertEqual(methods(api), ["reopenForumTopic"])
+        self.assertEqual(self.st.get_session(self.sid)["reopen_failures"], 2)
+        due_now(self.st)
+        api = drain(FakeApi(responses={"reopenForumTopic": [err]}))
         self.assertEqual(methods(api), ["reopenForumTopic", "sendMessage"])
         self.assertIsNone(self.general(api)[0].get("message_thread_id"))
         self.assertEqual(self.st.get_session(self.sid)["topic_id"], 31)
@@ -278,9 +284,12 @@ class ReopenFailureTests(unittest.TestCase):
 
     def test_success_resets_the_count(self):
         err = TelegramError("Internal Server Error", 500)
-        for _ in range(2):
-            stop_from_telegram(self.st, self.sid, FakeApi(responses={"reopenForumTopic": [err]}))
-        stop_from_telegram(self.st, self.sid)
+        stop_from_telegram(self.st, self.sid, FakeApi(responses={"reopenForumTopic": [err]}))
+        due_now(self.st)
+        drain(FakeApi(responses={"reopenForumTopic": [err]}))
+        self.assertEqual(self.st.get_session(self.sid)["reopen_failures"], 2)
+        due_now(self.st)
+        drain()
         self.assertEqual(self.st.get_session(self.sid)["reopen_failures"], 0)
 
 

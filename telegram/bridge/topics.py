@@ -121,59 +121,17 @@ def _topic(st, project, session, api):
         return session["topic_id"], True
     if _topics_unsupported(st, project):
         return None, True
-    # Another hook of this session (a subagent's card, the Stop thread) may be
-    # creating its topic right now: one creator at a time, and re-check after.
-    sid = session.get("session_id")
-    marker = st.dir / "locks" / ("topic-%s.creating" % sid)
-    if not _claim_marker(marker, TOPIC_CREATE_STALE):
-        return None, True  # this message goes to General; the next one finds the topic
-    try:
-        fresh = st.get_session(sid)
-        if isinstance(fresh, dict) and fresh.get("topic_id") is not None:
-            session["topic_id"] = fresh["topic_id"]
-            return fresh["topic_id"], True
-        return _create_topic(st, project, session, api)
-    finally:
-        try:
-            marker.unlink()
-        except OSError:
-            pass
-
-
-TOPIC_CREATE_STALE = 20  # a creator that died mid-way frees the marker after this
-
-
-def _claim_marker(path, stale):
-    for _ in (0, 1):
-        try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            os.close(os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_WRONLY))
-            return True
-        except FileExistsError:
-            try:
-                if time.time() - path.stat().st_mtime > stale:
-                    path.unlink()
-                    continue
-            except OSError:
-                continue
-            return False
-        except PermissionError:
-            return False  # Windows: the other creator's marker is being deleted
-        except OSError:
-            return True  # can't tell: behave as before
-    return False
-
-
-CREATE_MIN_BUDGET = 1.0  # seconds left that a topic creation needs to see its answer
+    # Only the leader's sender creates topics (outbox spec), so no creator marker.
+    # Re-read first: a topic saved since this session dict was read is reused.
+    fresh = st.get_session(session.get("session_id"))
+    if isinstance(fresh, dict) and fresh.get("topic_id") is not None \
+            and not st.topic_deleted(fresh["topic_id"]):
+        session["topic_id"] = fresh["topic_id"]
+        return fresh["topic_id"], True
+    return _create_topic(st, project, session, api)
 
 
 def _create_topic(st, project, session, api):
-    # Telegram can't list a chat's topics: one created but whose answer we never
-    # read (the budget ran out, the process exited) is never recorded or closed.
-    # So only start a creation that has time to finish; else General this once.
-    deadline = getattr(api, "deadline", None)
-    if isinstance(deadline, (int, float)) and deadline - time.time() < CREATE_MIN_BUDGET:
-        return None, True
     name = topic_name(st, session)
     try:
         topic = api.call("createForumTopic", chat_id=project.chat_id, name=name)["message_thread_id"]

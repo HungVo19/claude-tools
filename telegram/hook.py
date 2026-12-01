@@ -8,21 +8,21 @@ import os
 import re
 import secrets
 import sys
-import threading
 import time
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 try:  # a broken or half-written install must still exit 0 silently
-    from bridge import (accounts, cards, config, fsutil, leader, lock, paths, proc, state,
-                        topics, transcripts, waiter)
+    from bridge import (accounts, blog, cards, config, fsutil, leader, lock, outbox, paths,
+                        proc, state, topics, transcripts, waiter)
     from bridge.cards import input_hash
     from bridge.waiter import MAIN_DEADLINE, SUBAGENT_DEADLINE, wait_for_answer  # noqa: F401
+    # Api, TelegramError, ensure_topic and send_message: only the PermissionRequest
+    # waiter still talks to Telegram itself (until it queues too, outbox plan Task 7).
     from bridge.telegram_api import Api, TelegramError
     from bridge.topics import (RENAME_EVERY, TOPIC_NAME_MAX, ensure_topic, label as _label,  # noqa: F401
-                               rename as _rename, save as _save, send_message, topic as _topic,
-                               topic_name)
+                               save as _save, send_message, topic_name)
     _OK = True
 except BaseException:
     _OK = False
@@ -34,12 +34,7 @@ except BaseException:
 STOP_BLOCKING_TYPES = {"subagent", "workflow", "teammate"}
 NUDGE_INTERVAL = 1800
 FINISHED_MIN_SECONDS = 60  # a shorter turn sends no "Finished"; projects.json may override
-# Total seconds one invocation may spend on the network, counted from the hook's
-# start. A cold HTTPS call to api.telegram.org takes ~1 s from some networks, and
-# a lost topic costs three calls; 1.7 s silently dropped "Finished" replies. Still
-# well inside the 15 s hook timeout.
-BUDGET = 6.0
-CALL_TIMEOUT = 5.0
+CALL_TIMEOUT = 5.0  # socket timeout of the PermissionRequest waiter's own calls
 FALLBACK_TIMEOUT = 4  # socket timeout of the hook's own poller for ordinary calls
 FALLBACK_SLACK = 3  # and the extra on top of getUpdates' long-poll timeout
 SID_RE = re.compile(r"^[A-Za-z0-9_-]{1,100}$")
@@ -50,42 +45,38 @@ CONTEXT = ("Telegram bridge: lines starting with 'Telegram reply from the user [
 
 
 def _default_api(token):
-    return Api(token, timeout=CALL_TIMEOUT)
-
-
-class _Budgeted:
-    """Wraps an api so every call fits the invocation's shared deadline."""
-
-    def __init__(self, api, deadline):
-        self.api, self.deadline = api, deadline
-
-    def call(self, method, **params):
-        rem = self.deadline - time.time()
-        if rem <= 0.05:
-            raise TelegramError("deadline exceeded")
-        if hasattr(self.api, "timeout"):
-            self.api.timeout = min(CALL_TIMEOUT, rem)
-        return self.api.call(method, **params)
+    return Api(token, timeout=CALL_TIMEOUT)  # PermissionRequest only
 
 
 def _num(x):
     return x if isinstance(x, (int, float)) and not isinstance(x, bool) else None
 
 
-def _send(st, project, session, api, text, markup=None):
-    try:
-        return send_message(st, project, session, api, text, markup)
-    except TelegramError:
-        return None
+def _queue(st, kind, s, **fields):
+    """One outbox item for the leader's sender, with the snapshot it needs if the
+    session is gone by then (outbox spec: topic_id, label, transcript_path)."""
+    sid = s.get("session_id")
+    name = outbox.put(st, kind, sid, topic_id=s.get("topic_id"), label=_label(s),
+                      transcript_path=s.get("transcript_path"), **fields)
+    if name:
+        blog.log("queued %s %s %s" % (kind, str(sid)[:8], name))
+    else:
+        blog.log("queue failed %s %s" % (kind, str(sid)[:8]))
+    return name
 
 
-def _send_finished(st, project, session, api, text, markup):
-    """Send "finished" and remember which session it belongs to, so a reply to it
-    routes back there (router: msgmap/)."""
-    res = _send(st, project, session, api, text, markup)
-    mid = res.get("message_id") if isinstance(res, dict) else None
-    if isinstance(mid, int) and not isinstance(mid, bool):
-        st.put_record("msgmap", mid, {"session_id": session["session_id"]})
+def _topic_due(st, s, now):
+    """A quiet turn queues a silent "topic" item only when the sender has work:
+    no topic yet (or a deleted one), a closed one to reopen, or a rename that is
+    due and would change the name. Quiet turns in an open topic queue nothing."""
+    topic = s.get("topic_id")
+    if topic is None or st.topic_deleted(topic) or s.get("reopen") is True \
+            or st.topic_closed(topic):
+        return True
+    last = _num(s.get("topic_renamed_at"))
+    if last is not None and 0 <= now - last < RENAME_EVERY:
+        return False  # (the throttle first: no transcript read inside the gap)
+    return topic_name(st, s) != s.get("topic_name")
 
 
 def _clear_elsewhere(cur_id, pid, start):
@@ -286,18 +277,6 @@ def _session_end(st, project, p, sid):
         st.close_card(c["card_id"], "session ended")
 
 
-def _network(fn, deadline):
-    """Run fn in a daemon thread, waiting at most until the deadline."""
-    def run():
-        try:
-            fn()
-        except BaseException:
-            pass
-    t = threading.Thread(target=run, daemon=True)
-    t.start()
-    t.join(max(0.0, deadline - time.time()))
-
-
 def _background_running(s, p):
     """True when the session's transcript shows a background agent or shell still
     running, launched by the current claude process (claude_start is a FILETIME)."""
@@ -307,7 +286,9 @@ def _background_running(s, p):
     return transcripts.background_running(tpath, since=since)
 
 
-def _notify(st, project, p, sid, env, proc_pair, cur_id, api_factory, t0):
+def _notify(st, project, p, sid, env, proc_pair, cur_id):
+    """Stop / Notification: decide as before, then queue for the leader's sender.
+    No Telegram call here (outbox spec, "Hooks")."""
     event = p.get("hook_event_name")
     if event == "Stop":
         _close_main(st, sid)  # applies to every Stop, even a blocked one
@@ -320,7 +301,6 @@ def _notify(st, project, p, sid, env, proc_pair, cur_id, api_factory, t0):
         s = _write_session(st, p, sid, env, proc_pair(), None, cur_id)
     muted = s.get("muted") is True or st.project_muted()
     now = time.time()
-    held = None
     if event == "Notification":
         idle = p.get("notification_type") == "idle_prompt"
         held = _held(s) if idle else None
@@ -330,14 +310,14 @@ def _notify(st, project, p, sid, env, proc_pair, cur_id, api_factory, t0):
         if idle and _background_running(s, p):
             return  # idle at the prompt, but its background agents will wake it
         if held is not None:
-            # Nobody read the quiet turn's reply at the terminal: send it now, once,
+            # Nobody read the quiet turn's reply at the terminal: queue it now, once,
             # in place of "Still waiting" (it says more).
             _save(st, s, last_nudge=now, held_finished=None)
-            text, markup = held["text"], held["markup"]
             if held["rest"] or held["options"]:
                 st.put_record("refs", held["ref"], {
                     "type": "finished", "session_id": sid, "text": held["rest"],
                     "options": held["options"]})
+            _queue(st, "finished", s, text=held["text"], markup=held["markup"])
         else:
             s["last_nudge"] = now
             st.update_session(sid, last_nudge=now)
@@ -345,7 +325,7 @@ def _notify(st, project, p, sid, env, proc_pair, cur_id, api_factory, t0):
             text = cards.truncate(cards.redact(
                 "⏳ Still waiting — " + _label(s) + "\n"
                 + cards.bound(msg if isinstance(msg, str) else "")))[0]
-            markup = None
+            _queue(st, "nudge", s, text=text)
     else:
         finished = _finished_wanted(s, project, now) and not muted
         tpath = p.get("transcript_path")
@@ -365,23 +345,13 @@ def _notify(st, project, p, sid, env, proc_pair, cur_id, api_factory, t0):
         fields["held_finished"] = None if finished else {
             "text": text, "markup": markup, "ref": ref, "rest": rest, "options": options}
         _save(st, s, **fields)  # the turn is over
-    deadline = t0 + BUDGET
-    api = _Budgeted(api_factory(project.bot_token), deadline)
-    if held is not None:
-        _network(lambda: _send_finished(st, project, s, api, text, markup), deadline)
-    elif event == "Stop":
-        def work():
-            if finished:
-                _send_finished(st, project, s, api, text, markup)
-            else:
-                # Silent, even when muted: a session that has done a turn gets its
-                # topic (so the phone can reach it), and a closed one is reopened.
-                # No network call when the topic is already there and open.
-                _topic(st, project, s, api)
-            _rename(st, project, s, api, now)  # silent, so even when quiet or muted
-        _network(work, deadline)
-    else:
-        _network(lambda: _send(st, project, s, api, text, markup), deadline)
+        if finished:
+            _queue(st, "finished", s, text=text, markup=markup)  # the sender renames too
+        elif _topic_due(st, s, now):
+            # Silent, even when muted: a session that has done a turn gets its
+            # topic (so the phone can reach it), a closed one is reopened, and
+            # its name follows the conversation's title.
+            _queue(st, "topic", s)
 
 
 def _held(s):
@@ -470,7 +440,9 @@ def _permission(st, project, p, sid, env, proc_pair, cur_id, api_factory):
 
 
 def main(stdin_text, env, api_factory=_default_api, proc_info=None):
-    t0 = time.time()
+    """`api_factory` is used by PermissionRequest only; no other event talks to
+    Telegram."""
+    event = None
     try:
         if not _OK:
             return ""
@@ -495,7 +467,7 @@ def main(stdin_text, env, api_factory=_default_api, proc_info=None):
         if event == "SessionStart":
             return _session_start(st, p, sid, env, proc_pair(), cur_id)
         if event in ("Stop", "Notification"):
-            _notify(st, project, p, sid, env, proc_pair, cur_id, api_factory, t0)
+            _notify(st, project, p, sid, env, proc_pair, cur_id)
         elif event == "UserPromptSubmit":
             _close_main(st, sid)
             s = st.get_session(sid)
@@ -513,6 +485,11 @@ def main(stdin_text, env, api_factory=_default_api, proc_info=None):
             return _permission(st, project, p, sid, env, proc_pair, cur_id, api_factory)
         return ""
     except BaseException:
+        try:
+            if _OK:
+                blog.log_exc("hook %s" % event)
+        except BaseException:
+            pass
         return ""
 
 

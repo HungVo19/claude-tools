@@ -8,7 +8,7 @@ import unittest.mock
 
 import hook
 import monitor
-from bridge import cards, config, leader, paths, router, state, waiter
+from bridge import cards, config, leader, outbox, paths, router, sender, state, waiter
 from bridge.telegram_api import TelegramError
 from tests.tg.fakes import FakeApi, make_payload, temp_data_dir
 from tests.tg.test_router import DEAD, ME, add_session, msg, sent
@@ -25,10 +25,33 @@ def setup_project(chat_id=77, **extra):
 
 
 def run(payload, api=None, proc=PROC):
+    """Runs the hook, then one sender pass with `api`: hooks only queue (outbox
+    spec), so what reaches Telegram is what the leader's sender sends for them."""
     api = api or FakeApi()
+    hook_api = FakeApi()
     out = hook.main(json.dumps(payload), {"CLAUDE_CONFIG_DIR": os.getcwd()},
-                    api_factory=lambda token: api, proc_info=proc)
+                    api_factory=lambda token: hook_api, proc_info=proc)
+    if payload.get("hook_event_name") != "PermissionRequest" and hook_api.calls:
+        raise AssertionError("the hook called Telegram: %r" % hook_api.calls)
+    drain(api, payload.get("cwd"))
     return out, api
+
+
+def drain(api=None, cwd=None):
+    """One sender pass over the project's outbox, as the leader would run it."""
+    api = api or FakeApi()
+    project = config.find_project(cwd or os.getcwd())
+    if project is not None:
+        sender.run_once(state.state_for(project), project, api, time.time())
+    return api
+
+
+def due_now(st):
+    """Time passes: every queued item's retry wait is over."""
+    for name, item in outbox.pending(st):
+        if item is not None:
+            item["next_try"] = 0
+            outbox.save(st, name, item)
 
 
 def start(st, topic=None, source="startup", sid=None, proc=PROC):
@@ -858,9 +881,12 @@ class ReviewFixTests(unittest.TestCase):
                 self.assertEqual(methods(api), ["reopenForumTopic"])
                 self.assertIn("31", st.closed_topics())
                 self.assertEqual(st.get_session(sid)["topic_id"], 31)
-                api = stop_from_telegram(st, sid)
+                self.assertEqual(len(outbox.pending(st)), 1)  # kept for a retry, not lost
+                due_now(st)
+                api = drain()
                 self.assertEqual(methods(api), ["reopenForumTopic", "sendMessage"])
                 self.assertNotIn("31", st.closed_topics())
+                self.assertEqual(outbox.pending(st), [])
 
     # Minor 1
     def test_idle_delivery_then_terminal_turn_is_not_from_telegram(self):

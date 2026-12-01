@@ -5,7 +5,7 @@ import unittest
 import unittest.mock
 
 import hook
-from bridge import cards, config, paths, state
+from bridge import blog, cards, config, outbox, paths, sender, state
 from bridge.telegram_api import TelegramError
 from tests.tg.fakes import FakeApi, make_payload, temp_data_dir
 
@@ -27,9 +27,15 @@ def run(payload, api=None, env=None, proc=PROC):
     return out, api
 
 
+def queued(st, kind=None):
+    """The outbox items, oldest first (optionally only one kind)."""
+    return [i for _, i in outbox.pending(st) if kind is None or i["kind"] == kind]
+
+
 class _AlwaysFinished(unittest.TestCase):
-    """These tests are about how "Finished" is sent, not when: every Stop sends it
-    (test_topic_lifecycle.FinishedRuleTests covers the rule)."""
+    """These tests are about what "Finished" holds, not when: every Stop queues it
+    (test_topic_lifecycle.FinishedRuleTests covers the rule). How queued items
+    reach Telegram: test_sender."""
 
     def setUp(self):
         self.enterContext(unittest.mock.patch.object(hook, "_finished_wanted",
@@ -178,20 +184,26 @@ class HookTests(_AlwaysFinished):
             out, api = run(make_payload("SessionStart", session_id="../x"))
             self.assertEqual(out, "")
 
-    def test_stop_sends_finished(self):
+    def test_stop_queues_finished(self):
         with temp_data_dir():
             st = setup_project()
-            p = make_payload("SessionStart", source="startup")
+            p = make_payload("SessionStart", source="startup", transcript_path="C:/t/a.jsonl")
             run(p)
-            api = FakeApi(responses={"createForumTopic": [{"message_thread_id": 31}]})
-            out, _ = run(make_payload("Stop", session_id=p["session_id"],
-                                      last_assistant_message="all done"), api)
+            st.update_session(p["session_id"], topic_id=31)
+            out, api = run(make_payload("Stop", session_id=p["session_id"],
+                                        last_assistant_message="all done",
+                                        transcript_path="C:/t/a.jsonl"))
             self.assertEqual(out, "")
-            self.assertEqual([c[0] for c in api.calls], ["createForumTopic", "sendMessage"])
-            self.assertEqual(api.calls[1][1]["message_thread_id"], 31)
-            self.assertEqual(api.calls[1][1]["chat_id"], 77)
-            self.assertIn("all done", api.calls[1][1]["text"])
-            self.assertEqual(st.get_session(p["session_id"])["topic_id"], 31)
+            self.assertEqual(api.calls, [])
+            item, = queued(st)
+            self.assertEqual(item["kind"], "finished")
+            self.assertEqual(item["session_id"], p["session_id"])
+            self.assertIn("all done", item["text"])
+            self.assertIsNone(item["markup"])
+            self.assertEqual(item["topic_id"], 31)
+            self.assertEqual(item["label"], hook._label(st.get_session(p["session_id"])))
+            self.assertEqual(item["transcript_path"], "C:/t/a.jsonl")
+            self.assertIsInstance(st.get_session(p["session_id"])["last_stop_at"], float)
 
     def test_long_finished_gets_show_more_with_the_rest(self):
         with temp_data_dir():
@@ -199,12 +211,10 @@ class HookTests(_AlwaysFinished):
             p = make_payload("SessionStart", source="startup")
             run(p)
             body = "a" * 3000 + "MIDDLE" + "b" * 3000 + " token=hunter2 END"
-            api = FakeApi(responses={"createForumTopic": [{"message_thread_id": 31}]})
-            run(make_payload("Stop", session_id=p["session_id"],
-                             last_assistant_message=body), api)
-            params = [c[1] for c in api.calls if c[0] == "sendMessage"][0]
+            run(make_payload("Stop", session_id=p["session_id"], last_assistant_message=body))
+            params, = queued(st, "finished")
             key, action = cards.decode_cb(
-                params["reply_markup"]["inline_keyboard"][0][0]["callback_data"])
+                params["markup"]["inline_keyboard"][0][0]["callback_data"])
             self.assertEqual(action, "m")
             rec = st.get_record("refs", key)
             rest = rec["text"]
@@ -223,11 +233,10 @@ class HookTests(_AlwaysFinished):
             st = setup_project()
             p = make_payload("SessionStart", source="startup")
             run(p)
-            api = FakeApi(responses={"createForumTopic": [{"message_thread_id": 31}]})
             run(make_payload("Stop", session_id=p["session_id"],
-                             last_assistant_message="Which one?\n\n1. **Alpha**\n2. Beta"), api)
-            params = [c[1] for c in api.calls if c[0] == "sendMessage"][0]
-            rows = params["reply_markup"]["inline_keyboard"]
+                             last_assistant_message="Which one?\n\n1. **Alpha**\n2. Beta"))
+            params, = queued(st, "finished")
+            rows = params["markup"]["inline_keyboard"]
             parsed = [cards.decode_cb(r[0]["callback_data"]) for r in rows]
             self.assertEqual([a for _, a in parsed], ["o1", "o2"])
             self.assertEqual(rows[0][0]["text"], "1. Alpha")
@@ -240,45 +249,37 @@ class HookTests(_AlwaysFinished):
             st = setup_project()
             p = make_payload("SessionStart", source="startup")
             run(p)
-            api = FakeApi(responses={"createForumTopic": [{"message_thread_id": 31}]})
             run(make_payload("Stop", session_id=p["session_id"],
-                             last_assistant_message="all done"), api)
-            params = [c[1] for c in api.calls if c[0] == "sendMessage"][0]
-            self.assertIsNone(params.get("reply_markup"))
+                             last_assistant_message="all done"))
+            params, = queued(st, "finished")
+            self.assertIsNone(params.get("markup"))
 
-    def test_stop_records_finished_message_for_replies(self):
+    def test_notification_queues_a_nudge_not_a_finished(self):
         with temp_data_dir():
             st = setup_project()
             p = make_payload("SessionStart", source="startup")
             run(p)
-            api = FakeApi(responses={"createForumTopic": [{"message_thread_id": 31}],
-                                     "sendMessage": [{"message_id": 555}]})
-            run(make_payload("Stop", session_id=p["session_id"], last_assistant_message="ok"), api)
-            self.assertEqual(st.get_record("msgmap", "555"), {"session_id": p["session_id"]})
-
-    def test_nudge_is_not_recorded_as_finished(self):
-        with temp_data_dir():
-            st = setup_project()
-            p = make_payload("SessionStart", source="startup")
-            run(p)
-            api = FakeApi(responses={"createForumTopic": [{"message_thread_id": 31}],
-                                     "sendMessage": [{"message_id": 556}]})
-            run(make_payload("Notification", session_id=p["session_id"], message="hi"), api)
-            self.assertIsNone(st.get_record("msgmap", "556"))
+            st.update_session(p["session_id"], topic_id=31)
+            _, api = run(make_payload("Notification", session_id=p["session_id"], message="hi"))
+            self.assertEqual(api.calls, [])
+            item, = queued(st)
+            self.assertEqual((item["kind"], item["topic_id"]), ("nudge", 31))
+            self.assertIn("hi", item["text"])
+            self.assertEqual(item["label"], hook._label(st.get_session(p["session_id"])))
 
     def test_stop_skipped_for_running_subagent_not_for_monitor(self):
         with temp_data_dir():
-            setup_project()
+            st = setup_project()
             p = make_payload("SessionStart")
             run(p)
             sid = p["session_id"]
-            _, api = run(make_payload("Stop", session_id=sid, last_assistant_message="x",
-                                      background_tasks=[{"type": "subagent", "status": "running"}]))
-            self.assertEqual(api.calls, [])
-            _, api = run(make_payload("Stop", session_id=sid, last_assistant_message="x",
-                                      background_tasks=[{"type": "monitor", "status": "running"},
-                                                        {"type": "subagent", "status": "completed"}]))
-            self.assertIn("sendMessage", [c[0] for c in api.calls])
+            run(make_payload("Stop", session_id=sid, last_assistant_message="x",
+                             background_tasks=[{"type": "subagent", "status": "running"}]))
+            self.assertEqual(queued(st), [])
+            run(make_payload("Stop", session_id=sid, last_assistant_message="x",
+                             background_tasks=[{"type": "monitor", "status": "running"},
+                                               {"type": "subagent", "status": "completed"}]))
+            self.assertEqual([i["kind"] for i in queued(st)], ["finished"])
 
     def test_unconfigured_project_is_noop(self):
         with temp_data_dir():
@@ -287,9 +288,9 @@ class HookTests(_AlwaysFinished):
             out, api = run(make_payload("SessionStart"))
             self.assertEqual((out, api.calls), ("", []))
 
-    def test_stop_survives_network_failure(self):
+    def test_stop_queues_without_touching_the_network(self):
         with temp_data_dir():
-            setup_project()
+            st = setup_project()
             p = make_payload("SessionStart")
             run(p)
             t = time.time()
@@ -298,7 +299,8 @@ class HookTests(_AlwaysFinished):
                            FakeApi(fail_with=TelegramError("boom")))
             self.assertEqual(out, "")
             self.assertLess(time.time() - t, 2)
-            self.assertTrue(api.calls)
+            self.assertEqual(api.calls, [])
+            self.assertEqual(len(queued(st, "finished")), 1)
 
     def test_malformed_payloads_are_silent(self):
         with temp_data_dir():
@@ -341,19 +343,19 @@ class HookTests(_AlwaysFinished):
             p = make_payload("SessionStart")
             run(p)
             sid = p["session_id"]
-            _, api = run(make_payload("Notification", session_id=sid, message="idle"))
-            sends = [c for c in api.calls if c[0] == "sendMessage"]
+            run(make_payload("Notification", session_id=sid, message="idle"))
+            sends = queued(st, "nudge")
             self.assertEqual(len(sends), 1)
-            self.assertTrue(sends[0][1]["text"].startswith("⏳ Still waiting — "))
-            self.assertIn("idle", sends[0][1]["text"])
-            _, api = run(make_payload("Notification", session_id=sid, message="idle"))
-            self.assertEqual(api.calls, [])
+            self.assertTrue(sends[0]["text"].startswith("⏳ Still waiting — "))
+            self.assertIn("idle", sends[0]["text"])
+            run(make_payload("Notification", session_id=sid, message="idle"))
+            self.assertEqual(len(queued(st)), 1)
             st.add_card({"session_id": sid, "agent_id": None})
             s = st.get_session(sid)
             s["last_nudge"] = 0
             st.put_session(s)
-            _, api = run(make_payload("Notification", session_id=sid, message="idle"))
-            self.assertEqual(api.calls, [])
+            run(make_payload("Notification", session_id=sid, message="idle"))
+            self.assertEqual(len(queued(st)), 1)
 
     def test_idle_nudge_skipped_while_background_tasks_run(self):
         with temp_data_dir():
@@ -364,20 +366,20 @@ class HookTests(_AlwaysFinished):
             idle = dict(notification_type="idle_prompt", message="Claude is waiting for your input")
             with unittest.mock.patch.object(hook.transcripts, "background_running",
                                             return_value=True):
-                _, api = run(make_payload("Notification", session_id=sid, **idle))
-                self.assertEqual(api.calls, [])
+                run(make_payload("Notification", session_id=sid, **idle))
+                self.assertEqual(queued(st), [])
                 self.assertFalse(st.get_session(sid).get("last_nudge"))
                 # any other kind of notification still nudges
-                _, api = run(make_payload("Notification", session_id=sid,
-                                          notification_type="elicitation_dialog", message="?"))
-                self.assertEqual(len([c for c in api.calls if c[0] == "sendMessage"]), 1)
+                run(make_payload("Notification", session_id=sid,
+                                 notification_type="elicitation_dialog", message="?"))
+                self.assertEqual(len(queued(st, "nudge")), 1)
             s = st.get_session(sid)
             s["last_nudge"] = 0
             st.put_session(s)
             with unittest.mock.patch.object(hook.transcripts, "background_running",
                                             return_value=False):
-                _, api = run(make_payload("Notification", session_id=sid, **idle))
-                self.assertEqual(len([c for c in api.calls if c[0] == "sendMessage"]), 1)
+                run(make_payload("Notification", session_id=sid, **idle))
+                self.assertEqual(len(queued(st, "nudge")), 2)
 
     def test_session_end(self):
         with temp_data_dir():
@@ -400,78 +402,26 @@ class HookTests(_AlwaysFinished):
             self.assertEqual(out, "")
 
 
-class SlowApi(FakeApi):
-    def call(self, method, **params):
-        time.sleep(1.0)
-        return super().call(method, **params)
-
-
 class ReviewFixTests(_AlwaysFinished):
-    def test_slow_network_stays_under_budget(self):
-        with temp_data_dir():
-            setup_project()
-            p = make_payload("SessionStart")
-            run(p)
-            t = time.time()
-            out, _ = run(make_payload("Stop", session_id=p["session_id"],
-                                      last_assistant_message="x"), SlowApi())
-            self.assertEqual(out, "")
-            self.assertLess(time.time() - t, hook.BUDGET + 0.5)
-            self.assertLess(hook.BUDGET, 10)  # well inside the 15 s hook timeout
-
-    def test_slow_round_trip_still_delivers_finished(self):
-        # A cold HTTPS call to api.telegram.org takes ~1 s from some networks; a
-        # 1.7 s budget dropped the reply after a 5-minute Telegram-started turn.
-        class SlowSend(FakeApi):
-            def call(self, method, **params):
-                if method == "sendMessage":
-                    time.sleep(2.0)  # local work before it plus one cold round trip
-                return super().call(method, **params)
-        with temp_data_dir():
-            st = setup_project()
-            p = make_payload("SessionStart")
-            run(p)
-            st.update_session(p["session_id"], topic_id=31)
-            api = SlowSend(responses={"sendMessage": [{"message_id": 556}]})
-            run(make_payload("Stop", session_id=p["session_id"], last_assistant_message="x"), api)
-            self.assertEqual(st.get_record("msgmap", "556"), {"session_id": p["session_id"]})
-
-    def test_transport_failure_on_topic_skips_send(self):
-        with temp_data_dir():
-            setup_project()
-            p = make_payload("SessionStart")
-            run(p)
-            api = FakeApi(responses={"createForumTopic": [TelegramError("net")]})
-            run(make_payload("Stop", session_id=p["session_id"], last_assistant_message="x"), api)
-            self.assertEqual([c[0] for c in api.calls], ["createForumTopic"])
-
-    def test_topics_unsupported_is_cached(self):
-        with temp_data_dir():
-            setup_project()
-            p = make_payload("SessionStart")
-            run(p)
-            api = FakeApi(responses={"createForumTopic": [TelegramError("Bad Request: the chat is not a forum", 400)]})
-            run(make_payload("Stop", session_id=p["session_id"], last_assistant_message="x"), api)
-            self.assertEqual([c[0] for c in api.calls], ["createForumTopic", "sendMessage"])
-            self.assertIsNone(api.calls[1][1]["message_thread_id"])
-            api2 = FakeApi()
-            run(make_payload("Stop", session_id=p["session_id"], last_assistant_message="y"), api2)
-            self.assertEqual([c[0] for c in api2.calls], ["sendMessage"])
-
     def test_unregistered_session_is_registered_once(self):
         with temp_data_dir():
             st = setup_project()
             sid = "unseen1"
-            api = FakeApi(responses={"createForumTopic": [{"message_thread_id": 8}]})
-            run(make_payload("Stop", session_id=sid, last_assistant_message="a"), api)
+            run(make_payload("Stop", session_id=sid, last_assistant_message="a"))
             s = st.get_session(sid)
-            self.assertEqual(s["topic_id"], 8)
             self.assertIsNone(s["secret"])
             self.assertTrue(s["account"])
-            api2 = FakeApi()
-            run(make_payload("Notification", session_id=sid, message="m"), api2)
-            self.assertEqual([c[0] for c in api2.calls], ["sendMessage"])
-            self.assertEqual(api2.calls[0][1]["message_thread_id"], 8)
+            self.assertEqual([i["kind"] for i in queued(st)], ["finished"])
+            # the leader's sender makes its topic
+            project = config.find_project(os.getcwd())
+            api = FakeApi(responses={"createForumTopic": [{"message_thread_id": 8}]})
+            with unittest.mock.patch.object(blog, "log"):
+                sender.run_once(st, project, api, time.time())
+            self.assertEqual(st.get_session(sid)["topic_id"], 8)
+            run(make_payload("Notification", session_id=sid, message="m"))
+            item, = queued(st)
+            self.assertEqual((item["kind"], item["topic_id"]), ("nudge", 8))
+            self.assertIsNone(st.get_session(sid)["secret"])  # not registered again
 
     def test_blocked_stop_still_closes_main_cards(self):
         with temp_data_dir():
@@ -480,6 +430,7 @@ class ReviewFixTests(_AlwaysFinished):
             _, api = run(make_payload("Stop", session_id="s1",
                                       background_tasks=[{"type": "workflow", "status": "running"}]))
             self.assertEqual(api.calls, [])
+            self.assertEqual(queued(st), [])
             self.assertEqual(st.get_card(c)["status"], "closed")
 
     def test_missing_bridge_exits_silently(self):
@@ -529,63 +480,139 @@ class ReviewFixTests(_AlwaysFinished):
             p = make_payload("SessionStart")
             run(p)
             sid = p["session_id"]
-            _, api = run(make_payload("Notification", session_id=sid,
-                                      message="password=hunter2hunter2 ok"))
-            self.assertNotIn("hunter2hunter2", api.calls[-1][1]["text"])
+            run(make_payload("Notification", session_id=sid,
+                             message="password=hunter2hunter2 ok"))
+            item, = queued(st, "nudge")
+            self.assertNotIn("hunter2hunter2", item["text"])
+            self.assertIn("ok", item["text"])
             nudged = st.get_session(sid)["last_nudge"]
             self.assertGreater(nudged, 0)
             run(dict(p, source="compact"))
             self.assertEqual(st.get_session(sid)["last_nudge"], nudged)
 
 
-class TopicCacheTests(_AlwaysFinished):
-    def _stop(self, st, err):
-        p = make_payload("SessionStart")
+class QueueTests(unittest.TestCase):
+    """Outbox spec, "Hooks": hooks only queue; the leader's sender talks to Telegram."""
+
+    def setUp(self):
+        self.enterContext(temp_data_dir())
+        self.st = setup_project()
+        self.logged = []
+        self.enterContext(unittest.mock.patch.object(blog, "log", self.logged.append))
+        self.enterContext(unittest.mock.patch.object(hook.transcripts, "background_running",
+                                                     return_value=False))
+
+    def start(self, **fields):
+        p = make_payload("SessionStart", source="startup")
         run(p)
-        api = FakeApi(responses={"createForumTopic": [err]})
-        run(make_payload("Stop", session_id=p["session_id"], last_assistant_message="x"), api)
-        return api
+        if fields:
+            self.st.update_session(p["session_id"], **fields)
+        return p["session_id"]
 
-    def test_unrelated_errors_do_not_poison_cache(self):
-        for err in [TelegramError("Unauthorized", 401),
-                    TelegramError("Forbidden: bot was kicked from the chat", 403),
-                    TelegramError("Telegram returned an invalid response (HTTP 407)", 407),
-                    TelegramError("Bad Request: chat not found", 400)]:
-            with temp_data_dir():
-                st = setup_project()
-                api = self._stop(st, err)
-                self.assertEqual([c[0] for c in api.calls], ["createForumTopic", "sendMessage"])
-                self.assertFalse((st.dir / "topics.json").exists())
+    def quiet_stop(self, sid, api=None):
+        """A short terminal turn: no Finished."""
+        run(make_payload("UserPromptSubmit", session_id=sid))
+        self.st.update_session(sid, turn_started_at=time.time() - 5)
+        return run(make_payload("Stop", session_id=sid, last_assistant_message="done"), api)[1]
 
-    def test_not_a_forum_sets_cache(self):
-        with temp_data_dir():
-            st = setup_project()
-            self._stop(st, TelegramError("Bad Request: the chat is not a forum", 400))
-            c = json.loads((st.dir / "topics.json").read_text())
-            self.assertEqual((c["topics_unsupported"], c["chat_id"]), (True, 77))
+    def test_hooks_make_no_api_calls(self):
+        sid = self.start()
+        calls = []
 
-    def _cache_then_stop(self, st, **cache):
-        from bridge import fsutil
-        fsutil.atomic_write_json(st.dir / "topics.json", dict(topics_unsupported=True, **cache))
-        p = make_payload("SessionStart")
-        run(p)
-        api = FakeApi()
-        run(make_payload("Stop", session_id=p["session_id"], last_assistant_message="x"), api)
-        return [c[0] for c in api.calls]
+        def go(payload):
+            api = FakeApi()
+            run(payload, api)
+            calls.append((payload["hook_event_name"], api.calls))
+        go(make_payload("SessionStart", source="startup", session_id=sid))
+        go(make_payload("UserPromptSubmit", session_id=sid))
+        self.st.update_session(sid, telegram_delivered_at=time.time())
+        go(make_payload("Stop", session_id=sid, last_assistant_message="finished"))
+        go(make_payload("Notification", session_id=sid, message="idle"))
+        go(make_payload("UserPromptSubmit", session_id=sid))
+        self.st.update_session(sid, turn_started_at=time.time() - 5)
+        go(make_payload("Stop", session_id=sid, last_assistant_message="quiet"))  # held
+        go(make_payload("Notification", session_id=sid, notification_type="idle_prompt",
+                        message="Claude is waiting for your input"))
+        go(make_payload("Stop", session_id=sid, last_assistant_message="quiet again"))
+        go(make_payload("SessionEnd", session_id=sid, reason="logout"))
+        self.assertEqual([c for _, c in calls], [[]] * len(calls), calls)
+        items = queued(self.st)
+        # quiet turns of a session without a topic queue a silent "topic" item
+        self.assertEqual([i["kind"] for i in items],
+                         ["finished", "nudge", "topic", "finished", "topic"])
+        self.assertIn("quiet", items[3]["text"])  # the held reply, sent at idle
 
-    def test_cache_ignored_for_other_chat_or_when_old(self):
-        with temp_data_dir():
-            st = setup_project()
-            self.assertEqual(self._cache_then_stop(st, chat_id=999, at=time.time()),
-                             ["createForumTopic", "sendMessage"])
-        with temp_data_dir():
-            st = setup_project()
-            self.assertEqual(self._cache_then_stop(st, chat_id=77, at=time.time() - 90000),
-                             ["createForumTopic", "sendMessage"])
-        with temp_data_dir():
-            st = setup_project()
-            self.assertEqual(self._cache_then_stop(st, chat_id=77, at=time.time()),
-                             ["sendMessage"])
+    def test_quiet_stop_with_open_topic_queues_nothing(self):
+        sid = self.start(topic_id=31, topic_renamed_at=time.time())
+        api = self.quiet_stop(sid)
+        self.assertEqual(api.calls, [])
+        self.assertEqual(queued(self.st), [])
+        s = self.st.get_session(sid)
+        self.assertIsNotNone(s["held_finished"])  # decision fields as before
+        self.assertIsInstance(s["last_stop_at"], float)
+
+    def test_quiet_stop_with_unchanged_name_queues_nothing(self):
+        sid = self.start()
+        s = self.st.get_session(sid)
+        self.st.update_session(sid, topic_id=31, topic_name=hook.topic_name(self.st, s))
+        self.quiet_stop(sid)  # a rename is due, but the name would not change
+        self.assertEqual(queued(self.st), [])
+
+    def test_quiet_stop_without_topic_queues_a_topic_item(self):
+        sid = self.start()
+        self.quiet_stop(sid)
+        item, = queued(self.st)
+        self.assertEqual(item["kind"], "topic")
+        self.assertIsNone(item["topic_id"])
+        self.assertEqual(item["label"], hook._label(self.st.get_session(sid)))
+        self.assertIn("transcript_path", item)
+        self.assertNotIn("text", item)
+
+    def test_quiet_stop_with_closed_topic_queues_a_topic_item(self):
+        sid = self.start(topic_id=31, topic_renamed_at=time.time())
+        self.st.set_closed_topic(31, session_id=sid, chat_id=77, closed_at=time.time())
+        self.quiet_stop(sid)
+        self.assertEqual([(i["kind"], i["topic_id"]) for i in queued(self.st)], [("topic", 31)])
+
+    def test_quiet_stop_with_reopen_flag_queues_a_topic_item(self):
+        sid = self.start(topic_id=31, topic_renamed_at=time.time(), reopen=True)
+        self.quiet_stop(sid)
+        self.assertEqual([i["kind"] for i in queued(self.st)], ["topic"])
+
+    def test_quiet_stop_due_a_rename_queues_a_topic_item(self):
+        sid = self.start(topic_id=31, topic_name="old name",
+                         topic_renamed_at=time.time() - hook.RENAME_EVERY - 1)
+        self.quiet_stop(sid)
+        self.assertEqual([i["kind"] for i in queued(self.st)], ["topic"])
+
+    def test_muted_stop_still_queues_its_topic(self):
+        sid = self.start(muted=True, telegram_delivered_at=time.time())
+        run(make_payload("Stop", session_id=sid, last_assistant_message="x"))
+        self.assertEqual([i["kind"] for i in queued(self.st)], ["topic"])
+
+    def test_one_log_line_per_queued_item(self):
+        sid = self.start(telegram_delivered_at=time.time())
+        run(make_payload("Stop", session_id=sid, last_assistant_message="secret words"))
+        (name, _), = outbox.pending(self.st)
+        lines = [l for l in self.logged if l.startswith("queued ")]
+        self.assertEqual(lines, ["queued finished %s %s" % (sid[:8], name)])
+        self.assertFalse(any("secret words" in l for l in self.logged))
+
+    def test_swallowed_exception_is_logged(self):
+        sid = self.start()
+        exc = []
+        with unittest.mock.patch.object(blog, "log_exc", exc.append), \
+                unittest.mock.patch.object(hook, "_notify", side_effect=RuntimeError("x")):
+            out, _ = run(make_payload("Stop", session_id=sid))
+        self.assertEqual(out, "")
+        self.assertEqual(exc, ["hook Stop"])
+
+    def test_logging_failure_still_returns_quietly(self):
+        sid = self.start()
+        with unittest.mock.patch.object(blog, "log_exc", side_effect=OSError("disk")), \
+                unittest.mock.patch.object(hook, "_notify", side_effect=RuntimeError("x")):
+            out, _ = run(make_payload("Stop", session_id=sid))
+        self.assertEqual(out, "")
 
 
 if __name__ == "__main__":

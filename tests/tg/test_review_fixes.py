@@ -134,41 +134,6 @@ class SessionSwitchTests(unittest.TestCase):
         self.assertEqual(self.st.take_inbox(b), ["go on"])
 
 
-class TopicGoneTests(unittest.TestCase):
-    def setUp(self):
-        from tests.tg.test_topic_lifecycle import setup_project, start
-        self.enterContext(temp_data_dir())
-        self.project, self.st = setup_project()
-        self.sid = start(self.st, topic=31)
-
-    def send(self, error):
-        import hook
-        from bridge.telegram_api import TelegramError
-        api = FakeApi({"sendMessage": [TelegramError(error, 400), {"message_id": 5}],
-                       "createForumTopic": [{"message_thread_id": 99}]})
-        s = self.st.get_session(self.sid)
-        res = hook._send(self.st, self.project, s, api, "hi")
-        return res, api, self.st.get_session(self.sid)
-
-    def test_deleted_topic_replaced_and_message_resent(self):
-        res, api, s = self.send("Bad Request: message thread not found")
-        self.assertEqual(res, {"message_id": 5})
-        self.assertEqual(s["topic_id"], 99)
-        sends = [p for m, p in api.calls if m == "sendMessage"]
-        self.assertEqual([p["message_thread_id"] for p in sends], [31, 99])
-
-    def test_closed_topic_reopened_and_message_resent(self):
-        res, api, s = self.send("Bad Request: TOPIC_CLOSED")
-        self.assertEqual(res, {"message_id": 5})
-        self.assertIn("reopenForumTopic", [m for m, _ in api.calls])
-        self.assertEqual(s["topic_id"], 31)
-
-    def test_other_errors_not_retried(self):
-        res, api, s = self.send("Bad Request: message is too long")
-        self.assertIsNone(res)
-        self.assertEqual(len([m for m, _ in api.calls if m == "sendMessage"]), 1)
-
-
 class ProjectRootTests(unittest.TestCase):
     def test_submodules_are_their_own_projects(self):
         import shutil
@@ -352,19 +317,6 @@ class LockingTests(unittest.TestCase):
             self.assertLess(time.monotonic() - t0, 1.0)
             self.assertFalse(lock.exists())
 
-    def test_second_creator_does_not_make_another_topic(self):
-        import hook
-        from tests.tg.test_topic_lifecycle import setup_project, start
-        self.enterContext(temp_data_dir())  # setup_project writes projects.json
-        project, st = setup_project()
-        sid = start(st)
-        marker = st.dir / "locks" / ("topic-%s.creating" % sid)
-        marker.parent.mkdir(parents=True, exist_ok=True)
-        marker.write_text("")  # another hook of this session is creating it now
-        api = FakeApi({"createForumTopic": [{"message_thread_id": 99}]})
-        self.assertEqual(hook._topic(st, project, st.get_session(sid), api), (None, True))
-        self.assertNotIn("createForumTopic", [m for m, _ in api.calls])
-
 
 class LeftoverRiskTests(unittest.TestCase):
     def test_slow_topic_setup_still_posts_the_card_in_general(self):
@@ -403,17 +355,6 @@ class LeftoverRiskTests(unittest.TestCase):
             hook._tool_done(st, {"tool_name": card["tool_name"], "tool_input": card["tool_input"],
                                  "agent_id": None}, "s1")
             self.assertEqual(sum(st.is_closed(c) for c in (a, b)), 1)
-
-    def test_topic_not_created_without_budget_to_see_the_answer(self):
-        import hook
-        from tests.tg.test_topic_lifecycle import setup_project, start
-        self.enterContext(temp_data_dir())
-        project, st = setup_project()
-        sid = start(st)
-        api = hook._Budgeted(FakeApi({"createForumTopic": [{"message_thread_id": 9}]}),
-                             time.time() + 0.5)
-        self.assertEqual(hook._topic(st, project, st.get_session(sid), api), (None, True))
-        self.assertNotIn("createForumTopic", [m for m, _ in api.api.calls])
 
 
 class TranscriptTests(unittest.TestCase):
