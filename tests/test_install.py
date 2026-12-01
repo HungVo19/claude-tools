@@ -17,7 +17,16 @@ def run_install(home, *args):
                           env=env, capture_output=True, text=True, timeout=120)
 
 
-class InstallTest(unittest.TestCase):
+class _StubCheck:
+    def assert_only_stub_left(self):
+        code = self.home / ".claude-tools" / "telegram"
+        self.assertEqual([p.name for p in code.rglob("*")], ["hook.py"])  # for running sessions
+        r = subprocess.run([sys.executable, str(code / "hook.py")], input="{}",
+                           capture_output=True, text=True, timeout=30)
+        self.assertEqual((r.returncode, r.stdout), (0, ""))
+
+
+class InstallTest(_StubCheck, unittest.TestCase):
     def setUp(self):
         self._td = tempfile.TemporaryDirectory()
         self.addCleanup(self._td.cleanup)
@@ -81,7 +90,7 @@ class InstallTest(unittest.TestCase):
         (data / "projects.json").write_text("{}")
         run_install(self.home, "--uninstall", "telegram")
         self.assertTrue((data / "projects.json").exists())
-        self.assertFalse((self.home / ".claude-tools" / "telegram").exists())
+        self.assert_only_stub_left()
         run_install(self.home, "telegram")
         run_install(self.home, "--uninstall", "--purge", "telegram")
         self.assertFalse(data.exists())
@@ -112,7 +121,7 @@ class InstallTest(unittest.TestCase):
         self.assertEqual(after, foreign)
         self.assertNotIn("plugin", r.stdout)  # CT_SKIP_PLUGIN_CLI: no plugin CLI calls
         self.assertTrue((data / "projects.json").exists())
-        self.assertFalse((self.home / ".claude-tools" / "telegram").exists())
+        self.assert_only_stub_left()
         r = run_install(self.home, "--uninstall", "--purge")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertFalse(data.exists())
@@ -523,6 +532,32 @@ class PluginTest(unittest.TestCase):
         r = subprocess.run([bash, "-c", mon["command"]], capture_output=True, text=True, timeout=60)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(Path(marker.read_text()), code / "monitor.py")
+
+    def test_monitor_launcher_passes_shell_pid_that_reaches_claude(self):
+        """Run the way Claude Code runs a monitor (bash -c "... bash launcher"), where
+        Git Bash cuts the Windows parent chain: the hinted shell must still lead
+        back to this test process."""
+        bash = __import__("shutil").which("bash")
+        if not bash or "system32" in bash.lower() or not sys.platform.startswith("win"):
+            self.skipTest("no Git Bash")
+        code = self.home / "telegram"
+        code.mkdir(parents=True)
+        out = self.home / "hint.txt"
+        (code / "monitor.py").write_text(
+            "import os, sys\n"
+            f"sys.path.insert(0, {str(REPO / 'telegram')!r})\n"
+            "from bridge import proc\n"
+            "hint = int(os.environ['CT_MONITOR_SHELL_PID'])\n"
+            "pids = [hint] + [p for p, _ in proc.ancestors(hint)]\n"
+            f"open({str(out)!r}, 'w').write(' '.join(map(str, pids)))\n", encoding="utf-8")
+        with self.mock.patch.object(self.install, "real_python", lambda: Path(sys.executable).as_posix()), \
+                __import__("contextlib").redirect_stdout(__import__("io").StringIO()):
+            self.install.write_monitor_launcher(code, None)
+        launcher = (code / "run-monitor.sh").as_posix()
+        r = subprocess.run([bash, "-c", f"eval 'bash \"{launcher}\"' < /dev/null"],
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(str(os.getpid()), out.read_text().split())
 
     def test_register_plugin_updates_stale_cached_version(self):
         ver = json.loads((REPO / "telegram" / "marketplace" / "tg-bridge" / ".claude-plugin" / "plugin.json")

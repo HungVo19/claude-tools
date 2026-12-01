@@ -49,6 +49,44 @@ def _cut(text, limit):
     return text.encode("utf-16-le")[: limit * 2].decode("utf-16-le", "ignore")
 
 
+_WORD_SLACK = 512  # how far back a cut looks for whitespace before dropping a partial word
+_SPACE_RE = re.compile(r"\s")
+
+
+def _head_words(text, n):
+    """First ~n characters, ending at whitespace: a secret cut mid-way would be
+    too short for its redaction rule and show in part."""
+    head = text[:n]
+    if len(text) <= n:
+        return head
+    ends = [m.start() for m in _SPACE_RE.finditer(head, max(0, n - _WORD_SLACK))]
+    i = ends[-1] if ends else -1
+    return head[:i] if i >= n - _WORD_SLACK else head[:max(0, n - _WORD_SLACK)]
+
+
+def _tail_words(text, n):
+    """Last ~n characters, starting at whitespace (see _head_words)."""
+    if len(text) <= n:
+        return text
+    tail = text[-n:]
+    m = _SPACE_RE.search(tail)
+    return tail[m.start():] if m and m.start() <= _WORD_SLACK else tail[_WORD_SLACK:]
+
+
+def bound(text, limit=REDACT_INPUT_MAX):
+    """Text cut to at most `limit` characters for redaction, at a word boundary."""
+    return _head_words(_clean(text), limit)
+
+
+def bound_ends(text, limit=REDACT_INPUT_MAX):
+    """Like bound(), but keeps the start and the true end of a long text."""
+    text = _clean(text)
+    if len(text) <= limit:
+        return text
+    half = limit // 2
+    return _head_words(text, half) + "\n…\n" + _tail_words(text, half)
+
+
 def redact(text):
     text = _clean(text)
     for rx, repl in _REDACTIONS:
@@ -67,7 +105,7 @@ def _compose(prefix, body):
     """prefix + redacted body, truncated so the whole stays within 4096."""
     prefix = _clean(prefix)
     room = max(0, min(BODY_LIMIT, MAX_TEXT - _u16(prefix) - 1))
-    body, cut = truncate(redact(_clean(body)[:REDACT_INPUT_MAX]), room)
+    body, cut = truncate(redact(bound(body)), room)
     return prefix + body, cut
 
 
@@ -344,13 +382,14 @@ def finished_text(label, last_message, card_id=None):
 def finished_parts(label, last_message, ref=None):
     """(text, markup, rest, options) for the "Finished" message.
 
-    The reply is redacted, then flattened. When it is too long, the message
+    The reply is flattened, then redacted (flattening strips the
+    Markdown that can hide a "**password**: x" from the rules). When it is too long, the message
     keeps its start and its end (where Claude's conclusion and question are),
     and `rest` is the middle, for "Show more". `options` is find_options() of
     the reply. Buttons (one per option, then "Show more") need a `ref` to be
     kept under."""
     prefix = _clean("💬 Claude replied — %s\n\n" % _clean(label)[:200])
-    flat = flatten(redact(_clean(last_message)[:REDACT_INPUT_MAX]))
+    flat = redact(flatten(bound_ends(last_message)))
     options = find_options(flat)
     room = max(0, min(BODY_LIMIT, MAX_TEXT - _u16(prefix)))
     rest = ""

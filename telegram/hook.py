@@ -94,7 +94,7 @@ def topic_name(st, session):
     """`<title>` or, once the project has seen several accounts, `<title> · <account>`.
     The title: the conversation's custom title, its AI title, or a placeholder."""
     title = transcripts.session_title(session.get("transcript_path")) or ""
-    title = " ".join(cards.redact(title[:cards.REDACT_INPUT_MAX]).split())
+    title = " ".join(cards.redact(cards.bound(title)).split())
     if not title:
         title = "%s · %s" % (os.path.basename(str(session.get("cwd") or "").rstrip("/\\")),
                              str(session.get("session_id", ""))[:6])
@@ -174,6 +174,50 @@ def _topic(st, project, session, api):
         return session["topic_id"], True
     if _topics_unsupported(st, project):
         return None, True
+    # Another hook of this session (a subagent's card, the Stop thread) may be
+    # creating its topic right now: one creator at a time, and re-check after.
+    sid = session.get("session_id")
+    marker = st.dir / "locks" / ("topic-%s.creating" % sid)
+    if not _claim_marker(marker, TOPIC_CREATE_STALE):
+        return None, True  # this message goes to General; the next one finds the topic
+    try:
+        fresh = st.get_session(sid)
+        if isinstance(fresh, dict) and fresh.get("topic_id") is not None:
+            session["topic_id"] = fresh["topic_id"]
+            return fresh["topic_id"], True
+        return _create_topic(st, project, session, api)
+    finally:
+        try:
+            marker.unlink()
+        except OSError:
+            pass
+
+
+TOPIC_CREATE_STALE = 20  # a creator that died mid-way frees the marker after this
+
+
+def _claim_marker(path, stale):
+    for _ in (0, 1):
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            os.close(os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+            return True
+        except FileExistsError:
+            try:
+                if time.time() - path.stat().st_mtime > stale:
+                    path.unlink()
+                    continue
+            except OSError:
+                continue
+            return False
+        except PermissionError:
+            return False  # Windows: the other creator's marker is being deleted
+        except OSError:
+            return True  # can't tell: behave as before
+    return False
+
+
+def _create_topic(st, project, session, api):
     name = topic_name(st, session)
     try:
         topic = api.call("createForumTopic", chat_id=project.chat_id, name=name)["message_thread_id"]
@@ -221,13 +265,32 @@ def ensure_topic(st, project, session, api):
     return _topic(st, project, session, api)[0]
 
 
+def send_message(st, project, session, api, text, markup=None):
+    """sendMessage in the session's topic; raises on failure. A topic the user
+    deleted or closed in the Telegram app (our state still thinks it's open) is
+    replaced or reopened, and the message sent again, once."""
+    for attempt in (0, 1):
+        topic, ok = _topic(st, project, session, api)
+        if not ok:
+            raise TelegramError("topic setup failed")
+        try:
+            return api.call("sendMessage", chat_id=project.chat_id, text=text,
+                            message_thread_id=topic, reply_markup=markup)
+        except TelegramError as e:
+            desc = str(getattr(e, "description", "") or "").lower()
+            if attempt or topic is None or getattr(e, "code", None) != 400:
+                raise
+            if any(d in desc for d in _TOPIC_GONE):
+                _save(st, session, topic_id=None, reopen=False)  # a new topic next
+            elif "topic_closed" in desc:
+                _save(st, session, reopen=True)  # reopened next
+            else:
+                raise
+
+
 def _send(st, project, session, api, text, markup=None):
-    topic, ok = _topic(st, project, session, api)
-    if not ok:
-        return
     try:
-        return api.call("sendMessage", chat_id=project.chat_id, text=text,
-                        message_thread_id=topic, reply_markup=markup)
+        return send_message(st, project, session, api, text, markup)
     except TelegramError:
         return None
 
@@ -273,6 +336,16 @@ def _write_session(st, p, sid, env, proc_info, source, cur_id, secret=None):
             _clear_elsewhere(cur_id, pid, start)
         except Exception:
             pass
+    elif source == "resume" and start is not None:
+        # /resume inside a running claude switches conversations in the same
+        # process: the earlier one is over, or it would stay "live" next to this one
+        for s in st.all_sessions():
+            other = s.get("session_id")
+            if (isinstance(other, str) and other != sid
+                    and (s.get("claude_pid"), s.get("claude_start")) == (pid, start)):
+                st.end_session(other)  # the leader closes its topic in the project chat
+                for c in st.open_cards(other):
+                    st.close_card(c["card_id"], "session switched")
     prev = existing or {}
     title = p.get("session_title")
     # Every registration takes the session's old topic back, if it has one: a
@@ -281,17 +354,29 @@ def _write_session(st, p, sid, env, proc_info, source, cur_id, secret=None):
     topic, closed = st.reclaim_topic(sid, prev.get("topic_id"))
     reopen = (prev.get("reopen") is True or closed) and topic is not None
     tpath = p.get("transcript_path")
-    session = dict(prev)  # keeps muted, topic_name and the like
-    session.update({
-        "session_id": sid, "config_dir": str(cfg_dir), "account": accounts.account_label(cfg_dir),
-        "cwd": p["cwd"], "claude_pid": pid, "claude_start": start,
-        "topic_id": topic, "reopen": reopen, "secret": fresh or prev.get("secret") or secret,
-        "heartbeat": time.time(), "dead_seen_at": None,
-        "last_nudge": 0 if source == "clear" else prev.get("last_nudge", 0),
-        "title": title if isinstance(title, str) and title else None,
-        "transcript_path": tpath if isinstance(tpath, str) and tpath else prev.get("transcript_path"),
-    })
-    st.put_session(session)
+    with st.locked("session-" + sid):
+        # re-read under the lock: another hook (a Stop thread saving a new topic,
+        # the monitor) may have written since `prev` was read; keep what it wrote
+        cur = st.get_session(sid) or prev
+        if topic is None and cur.get("topic_id") is not None \
+                and not st.topic_deleted(cur["topic_id"]):
+            topic, reopen = cur["topic_id"], cur.get("reopen") is True
+        session = dict(cur)  # keeps muted, topic_name and the like
+        session.update({
+            "session_id": sid, "config_dir": str(cfg_dir),
+            "account": accounts.account_label(cfg_dir),
+            "cwd": p["cwd"], "claude_pid": pid, "claude_start": start,
+            "topic_id": topic, "reopen": reopen, "secret": fresh or cur.get("secret") or secret,
+            "heartbeat": time.time(), "dead_seen_at": None,
+            "last_nudge": 0 if source == "clear" else cur.get("last_nudge", 0),
+            # a clear starts a new conversation: nothing of the old turn carries over
+            **({"held_finished": None, "turn_started_at": None, "turn_had_card": False,
+                "telegram_delivered_at": None} if source == "clear" else {}),
+            "title": title if isinstance(title, str) and title else None,
+            "transcript_path": tpath if isinstance(tpath, str) and tpath
+            else cur.get("transcript_path"),
+        })
+        st.put_session(session)
     st.add_account(str(cfg_dir))
     return session
 
@@ -465,7 +550,7 @@ def _notify(st, project, p, sid, env, proc_pair, cur_id, api_factory, t0):
             msg = p.get("message")
             text = cards.truncate(cards.redact(
                 "⏳ Still waiting — " + _label(s) + "\n"
-                + (msg if isinstance(msg, str) else "")[:cards.REDACT_INPUT_MAX]))[0]
+                + cards.bound(msg if isinstance(msg, str) else "")))[0]
             markup = None
     else:
         finished = _finished_wanted(s, project, now) and not muted
@@ -583,7 +668,8 @@ def _permission(st, project, p, sid, env, proc_pair, cur_id, api_factory):
 
     try:
         return waiter.handle_permission(p, project, st, s, api_factory(project.bot_token),
-                                        topic_fn=ensure_topic, poll_fallback=poll_fallback)
+                                        topic_fn=ensure_topic, poll_fallback=poll_fallback,
+                                        send_fn=send_message)
     finally:
         if held:
             held[0].release()

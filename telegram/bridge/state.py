@@ -3,16 +3,25 @@
 Safe under concurrency: atomic writes, exclusive create, claim-by-rename.
 Directories are created lazily; reads of missing paths return empty results.
 """
+import contextlib
 import json
 import os
 import secrets
+import threading
 import time
 
 from . import fsutil, paths, proc
 
+LOCK_WAIT = 2.0  # never longer: a hook must not hang on another process's lock
+LOCK_STALE = 10.0  # a lock file this old was left by a crash
+_held = threading.local()
+
 HOUR = 3600
 DAY = 86400
 WEEK = 7 * DAY
+STALE_CLAIM = 30  # a monitor prints a claimed text within milliseconds
+LEFTOVER_AFTER = 30  # a /clear migration moves its text well within this
+LEFTOVER_PER_SWEEP = 50
 RECORDS = ("replies", "partial", "refs", "msgmap", "resuming")  # small keyed records kept by the router
 
 
@@ -91,6 +100,46 @@ class ProjectState:
     def __init__(self, project_id):
         self.dir = paths.state_dir(project_id)
 
+    @contextlib.contextmanager
+    def locked(self, name):
+        """Short cross-process lock around a read-modify-write of one record, so
+        two writers don't undo each other. Re-entrant within a thread. Fails open:
+        after LOCK_WAIT it goes ahead without the lock rather than block a hook."""
+        held = getattr(_held, "names", None)
+        if held is None:
+            held = _held.names = set()
+        key = (str(self.dir), name)
+        if key in held:
+            yield
+            return
+        path = self.dir / "locks" / (name + ".lock")
+        got = False
+        deadline = time.monotonic() + LOCK_WAIT
+        while True:
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                os.close(os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+                got = True
+                break
+            except FileExistsError:
+                if time.time() - _mtime(path) > LOCK_STALE:
+                    _unlink(path)
+                    continue
+            except PermissionError:
+                pass  # Windows: the previous holder's delete is still pending; retry
+            except OSError:
+                break  # can't lock at all: go ahead unlocked
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.01)
+        held.add(key)
+        try:
+            yield
+        finally:
+            held.discard(key)
+            if got:
+                _unlink(path)
+
     def _glob(self, sub, pattern):
         try:
             return sorted((self.dir / sub).glob(pattern))
@@ -136,23 +185,34 @@ class ProjectState:
     def update_session(self, sid, **fields):
         """Merge fields into the current session file (re-read, so a write by
         another process in the meantime isn't undone). False when it's gone."""
-        s = self.get_session(sid)
-        if not isinstance(s, dict):
+        if _bad(sid):
             return False
-        s.update(fields)
-        self.put_session(s)
-        return True
+        with self.locked("session-" + sid):
+            s = self.get_session(sid)
+            for _ in range(10):  # a read can fail for a moment (antivirus, a writer's replace)
+                if isinstance(s, dict) or not self.has_session(sid):
+                    break
+                time.sleep(0.02)
+                s = self.get_session(sid)
+            if not isinstance(s, dict) or not self.has_session(sid):
+                return False  # never brings back a session that just ended
+            s.update(fields)
+            self.put_session(s)
+            return True
 
     def end_session(self, sid, chat_id=None, now=None):
         """The session is over: record its topic for the leader to close, then
         drop the file. Local only (SessionEnd has no network budget)."""
-        s = self.get_session(sid)
-        topic = s.get("topic_id") if isinstance(s, dict) else None
-        if _int(topic) is not None:
-            self.record_ended_topic(topic, _label(s), sid, chat_id, now,
-                                    claude_pid=s.get("claude_pid"),
-                                    claude_start=s.get("claude_start"))
-        self.remove_session(sid)
+        if _bad(sid):
+            return
+        with self.locked("session-" + sid):
+            s = self.get_session(sid)
+            topic = s.get("topic_id") if isinstance(s, dict) else None
+            if _int(topic) is not None:
+                self.record_ended_topic(topic, _label(s), sid, chat_id, now,
+                                        claude_pid=s.get("claude_pid"),
+                                        claude_start=s.get("claude_start"))
+            self.remove_session(sid)
 
     def topic_in_use(self, topic_id):
         """True when a session file names this topic, or when a session file
@@ -218,14 +278,16 @@ class ProjectState:
         fsutil.atomic_write_json(self._closed_file(), d)
 
     def set_closed_topic(self, topic_id, **fields):
-        d = self.closed_topics()
-        d[str(topic_id)] = dict(d.get(str(topic_id), {}), **fields)
-        self._write_closed(d)
+        with self.locked("closed_topics"):
+            d = self.closed_topics()
+            d[str(topic_id)] = dict(d.get(str(topic_id), {}), **fields)
+            self._write_closed(d)
 
     def discard_closed_topic(self, topic_id):
-        d = self.closed_topics()
-        if d.pop(str(topic_id), None) is not None:
-            self._write_closed(d)
+        with self.locked("closed_topics"):
+            d = self.closed_topics()
+            if d.pop(str(topic_id), None) is not None:
+                self._write_closed(d)
 
     def topic_closed(self, topic_id):
         """Closed by the sweep and not deleted: a live session must reopen it."""
@@ -290,8 +352,14 @@ class ProjectState:
         """Move a session to a new id (/clear): its record, held and inbox text,
         and open cards. `overrides` go into the new record's very first write
         (the hook passes the new secret, so the new id never carries the old one)."""
+        if _bad(old) or _bad(new) or old == new:
+            return
+        with self.locked("session-" + old), self.locked("session-" + new):
+            self._migrate(old, new, overrides)
+
+    def _migrate(self, old, new, overrides):
         o = self.get_session(old)
-        if o is None or old == new or _bad(new):
+        if o is None:
             return
         n = self.get_session(new) or {}
         merged = dict(o)
@@ -307,6 +375,10 @@ class ProjectState:
                 c["session_id"] = new
                 fsutil.atomic_write_json(self.dir / "cards" / (c["card_id"] + ".json"), c)
         self.remove_session(old)
+        # text a router stored for `old` while this ran (it checked the session
+        # before we removed it) follows too; anything later becomes orphan text
+        self._move_files(self._glob("held/" + old, "*.txt"), self.dir / "held" / new)
+        self._move_files(self._glob("inbox/" + old, "*.txt"), self.dir / "inbox" / new)
 
     # cards
     def _closed(self, card_id):
@@ -434,17 +506,28 @@ class ProjectState:
             return 0
         return self._move_files(self._glob("held/" + sid, "*.txt"), self.dir / "inbox" / sid)
 
-    def take_inbox(self, sid):
-        """Texts in update-id order. Also re-adopts files stranded in taken/
-        by a crash (the claimed name keeps the update-id prefix)."""
+    def take_inbox(self, sid, now=None):
+        """Texts in update-id order, removed from the store at once. A caller
+        that must not lose text on a failed write uses claim_inbox/finish_taken."""
+        got = self.claim_inbox(sid, now)
+        self.finish_taken([p for p, _ in got])
+        return [t for _, t in got]
+
+    def claim_inbox(self, sid, now=None):
+        """[(claimed path, text)] in update-id order, moved to taken/. The text
+        stays there until finish_taken(); a claim older than STALE_CLAIM (its
+        claimer crashed or failed to print it) is re-adopted. A fresh claim
+        belongs to another monitor that is printing it right now."""
         if _bad(sid):
             return []
+        now = time.time() if now is None else now
         taken = self.dir / "taken" / sid
         mine = []
         for f in self._glob("taken/" + sid, "*.txt.*"):
-            got = fsutil.claim(f, taken)
-            if got is not None:
-                mine.append(got)
+            if now - _mtime(f) >= STALE_CLAIM:
+                got = fsutil.claim(f, taken)
+                if got is not None:
+                    mine.append(got)
         for f in self._glob("inbox/" + sid, "*.txt"):
             got = fsutil.claim(f, taken)
             if got is not None:
@@ -452,11 +535,59 @@ class ProjectState:
         out = []
         for f in sorted(mine, key=lambda p: p.name):
             try:
-                out.append(f.read_text(encoding="utf-8"))
+                os.utime(f, (now, now))  # the claim's age, for re-adoption
             except OSError:
-                continue  # leave it in taken/ for the next call
-            _unlink(f)
+                pass
+            try:
+                out.append((f, f.read_text(encoding="utf-8")))
+            except OSError:
+                continue  # leave it in taken/ for a later call
         return out
+
+    @staticmethod
+    def finish_taken(paths):
+        for p in paths:
+            _unlink(p)
+
+    def orphan_leftovers(self, now=None, limit=LEFTOVER_PER_SWEEP):
+        """Text left in inbox/, held/ or taken/ for a session that no longer has a
+        session file (it ended, crashed, or /clear moved it while text arrived)
+        becomes orphan text: offered to the next session, never delivered on its
+        own (decision 10). Files younger than LEFTOVER_AFTER are left alone, so a
+        /clear migration in progress can finish moving them. Empty per-session
+        dirs of such sessions are removed. Returns how many became orphans."""
+        now = time.time() if now is None else now
+        n = 0
+        for sub, pattern in (("held", "*.txt"), ("inbox", "*.txt"), ("taken", "*.txt.*")):
+            try:
+                dirs = [p for p in (self.dir / sub).iterdir() if p.is_dir()]
+            except OSError:
+                continue
+            for d in dirs:
+                if _bad(d.name) or self.has_session(d.name):
+                    continue
+                for f in sorted(d.glob(pattern), key=lambda p: p.name):
+                    if n >= limit:
+                        return n
+                    if now - _mtime(f) < LEFTOVER_AFTER:
+                        continue
+                    got = fsutil.claim(f, self.dir / "leftover")
+                    if got is None:
+                        continue
+                    try:
+                        uid = int(f.name[:12])
+                        text = got.read_text(encoding="utf-8")
+                    except (ValueError, OSError):
+                        _unlink(got)
+                        continue
+                    self.add_orphan(uid, {"text": text, "date": int(now)})
+                    _unlink(got)
+                    n += 1
+                try:
+                    d.rmdir()  # only succeeds when empty
+                except OSError:
+                    pass
+        return n
 
     def add_orphan(self, update_id, msg):
         return fsutil.create_exclusive(self.dir / "orphan" / _uname(update_id, ".json"),
@@ -625,6 +756,8 @@ class ProjectState:
             if c.get("status") == "closed" and _mtime(p) < cutoff:
                 _unlink(p)
         ages = [(sub, cutoff) for sub in ("seen", "orphan", "closed", "replies", "partial", "refs")]
+        # an answered card's claim, once its card is gone (the card goes after a day)
+        ages.append(("claimed", now - 2 * DAY))
         ages.append(("msgmap", now - WEEK))
         ages += [("jobs", now - HOUR), ("pending", now - HOUR),  # launch requests and their prompts
                  ("resuming", now - HOUR)]

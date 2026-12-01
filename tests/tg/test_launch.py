@@ -41,6 +41,15 @@ class CleanEnvTests(unittest.TestCase):
             env = launch.clean_env(dict(self.BASE), cfg)
             self.assertNotIn("CLAUDE_CONFIG_DIR", env, cfg)
 
+    def test_user_set_claude_code_variables_kept(self):
+        base = dict(self.BASE, CLAUDE_CODE_GIT_BASH_PATH="D:/git/bash.exe", CLAUDE_PID="7")
+        env = launch.clean_env(base, None,
+                               persistent={"CLAUDE_CODE_GIT_BASH_PATH": "D:/git/bash.exe",
+                                           "CLAUDE_CODE_ENTRYPOINT": "other"})
+        self.assertEqual(env["CLAUDE_CODE_GIT_BASH_PATH"], "D:/git/bash.exe")
+        for k in ("CLAUDE_CODE_ENTRYPOINT", "CLAUDE_PID", "CLAUDECODE"):
+            self.assertNotIn(k, env)
+
     def test_clean_env_does_not_mutate_base(self):
         base = dict(self.BASE)
         launch.clean_env(base, None)
@@ -54,10 +63,19 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(cmd, ["C:/bin/claude.exe", TRICKY])
 
     def test_command_for_without_prompt_and_resume(self):
-        with mock.patch("shutil.which", return_value=None):
-            self.assertEqual(launch.command_for({"mode": "new", "prompt": ""}), ["claude"])
+        with mock.patch("shutil.which", return_value="C:/bin/claude.exe"):
+            self.assertEqual(launch.command_for({"mode": "new", "prompt": ""}), ["C:/bin/claude.exe"])
             self.assertEqual(launch.command_for({"mode": "resume", "session_id": "abc"}),
-                             ["claude", "--resume", "abc"])
+                             ["C:/bin/claude.exe", "--resume", "abc"])
+
+    def test_command_for_never_runs_a_bare_or_project_claude(self):
+        with mock.patch("shutil.which", return_value=None):
+            with self.assertRaises(ValueError):
+                launch.command_for({"mode": "new", "prompt": ""})
+        here = str(Path.cwd() / "claude.cmd")
+        with mock.patch("shutil.which", return_value=here):
+            with self.assertRaises(ValueError):
+                launch.command_for({"mode": "new", "prompt": ""})
 
     def test_command_for_rejects_bad_job(self):
         for job in ({"mode": "zap"}, {"mode": "resume", "session_id": None},

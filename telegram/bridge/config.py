@@ -1,4 +1,5 @@
 """projects.json: the allowed Telegram user and the projects that have a bot."""
+import json
 import os
 from dataclasses import dataclass, field
 
@@ -30,6 +31,37 @@ def _file():
     return paths.data_dir() / "projects.json"
 
 
+class ConfigError(Exception):
+    """projects.json exists but can't be read: writing it now would wipe it."""
+
+
+def _raw_for_write():
+    """The file's current content for a writer; {} when there is none yet."""
+    p = _file()
+    if not p.exists():
+        return {}
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        raise ConfigError("%s can't be read (%s). Fix or remove it, then try again; "
+                          "nothing was changed." % (p, type(e).__name__))
+    if not isinstance(data, dict):
+        raise ConfigError("%s is not a JSON object. Fix or remove it, then try again; "
+                          "nothing was changed." % p)
+    return data
+
+
+def check_writable():
+    """Raise ConfigError now rather than after a long pairing wait."""
+    _raw_for_write()
+
+
+def _valid_entry(p):
+    return (isinstance(p, dict) and isinstance(p.get("name"), str)
+            and isinstance(p.get("bot_token"), str)
+            and (p.get("chat_id") is None or _int_or_none(p.get("chat_id")) is not None))
+
+
 def _int_or_none(v):
     return v if isinstance(v, int) and not isinstance(v, bool) else None
 
@@ -42,12 +74,9 @@ def load() -> Config:
     projects = {}
     if isinstance(raw, dict):
         for root, p in raw.items():
-            if not (isinstance(p, dict) and isinstance(p.get("name"), str)
-                    and isinstance(p.get("bot_token"), str)):
+            if not _valid_entry(p):
                 continue
             chat = p.get("chat_id")
-            if chat is not None and _int_or_none(chat) is None:
-                continue
             fin = _int_or_none(p.get("finished_min_seconds"))
             delete = p.get("topic_delete_after_seconds", _UNSET)
             if delete is not None:
@@ -70,9 +99,17 @@ def _entry(p):
 
 
 def save(cfg: Config) -> None:
+    """Write cfg. Refuses (ConfigError) when the file is there but unreadable, and
+    keeps entries load() had to skip (a hand-edit gone wrong), so a save never
+    silently drops another project's token."""
+    raw = _raw_for_write().get("projects")
+    kept = {root: p for root, p in raw.items()
+            if root not in cfg.projects and not _valid_entry(p)} if isinstance(raw, dict) else {}
+    projects = dict(kept)
+    projects.update({root: _entry(p) for root, p in cfg.projects.items()})
     fsutil.atomic_write_json(_file(), {
         "allowed_user_id": cfg.allowed_user_id,
-        "projects": {root: _entry(p) for root, p in cfg.projects.items()},
+        "projects": projects,
     })
 
 
@@ -84,9 +121,10 @@ def find_project(cwd: str) -> "Project | None":
     for key, p in cfg.projects.items():
         if os.path.normcase(key) == root:
             return p
-    # Non-git folder inside a saved root.
+    # Non-git folder inside a saved root: the deepest (most specific) root wins.
+    best, best_len = None, -1
     for key, p in cfg.projects.items():
-        k = os.path.normcase(key).rstrip("/\\")
-        if root.replace("\\", "/").startswith(k.replace("\\", "/") + "/"):
-            return p
-    return None
+        k = os.path.normcase(key).rstrip("/\\").replace("\\", "/")
+        if root.replace("\\", "/").startswith(k + "/") and len(k) > best_len:
+            best, best_len = p, len(k)
+    return best

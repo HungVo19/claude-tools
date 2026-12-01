@@ -74,7 +74,7 @@ def valid_session_id(sid):
 def _parse_line(raw):
     try:
         r = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError):
+    except (UnicodeDecodeError, ValueError, RecursionError):  # deep nesting raises RecursionError
         return None
     return r if isinstance(r, dict) else None
 
@@ -151,7 +151,7 @@ def _tail(path, size):
 def _title(head, tail):
     text = (tail.get("custom") or head["custom"] or tail.get("ai") or head["ai"]
             or head["first"] or tail.get("last") or head["last"] or "")
-    text = " ".join(cards.redact(text[:cards.REDACT_INPUT_MAX]).split())
+    text = " ".join(cards.redact(cards.bound(text)).split())
     return cards._cut(text, TITLE_MAX)
 
 

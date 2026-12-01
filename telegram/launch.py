@@ -35,10 +35,51 @@ def _same_dir(a, b):
     return os.path.normcase(str(a)) == os.path.normcase(str(b))
 
 
-def clean_env(base, config_dir, pending=None):
-    env = {k: v for k, v in base.items()
-           if k.upper() not in ("CLAUDE_CONFIG_DIR", "CLAUDECODE", "CLAUDE_PROJECT_DIR", PENDING_ENV)
-           and not k.upper().startswith("CLAUDE_CODE_")}
+# What a running session sets for its children; a new session must not inherit it.
+_SESSION_VARS = ("CLAUDECODE", "CLAUDE_PROJECT_DIR", "CLAUDE_PID", "CLAUDE_EFFORT",
+                 "CT_MONITOR_SHELL_PID")
+
+
+def _persistent_env():
+    """{NAME: value} the user set for good (HKCU and system Environment). Such a
+    CLAUDE_CODE_* variable (CLAUDE_CODE_GIT_BASH_PATH, CLAUDE_CODE_USE_BEDROCK...)
+    is the user's choice and is kept; the rest came from the parent session."""
+    out = {}
+    try:
+        import winreg
+    except ImportError:
+        return out
+    keys = ((winreg.HKEY_LOCAL_MACHINE,
+             r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"),
+            (winreg.HKEY_CURRENT_USER, "Environment"))
+    for hive, path in keys:  # user values override system ones, as Windows does
+        try:
+            with winreg.OpenKey(hive, path) as k:
+                i = 0
+                while True:
+                    try:
+                        name, value, _ = winreg.EnumValue(k, i)
+                    except OSError:
+                        break
+                    out[name.upper()] = str(value)
+                    i += 1
+        except OSError:
+            continue
+    return out
+
+
+def clean_env(base, config_dir, pending=None, persistent=None):
+    keep = _persistent_env() if persistent is None else persistent
+
+    def inherited(k, v):
+        u = k.upper()
+        if u in ("CLAUDE_CONFIG_DIR", PENDING_ENV):
+            return False
+        if u in _SESSION_VARS or u.startswith("CLAUDE_CODE_"):
+            return keep.get(u) == v  # only what the user set themselves
+        return True
+
+    env = {k: v for k, v in base.items() if inherited(k, v)}
     if config_dir is not None and not _same_dir(config_dir, Path.home() / ".claude"):
         env["CLAUDE_CONFIG_DIR"] = str(config_dir)
     if pending is not None:
@@ -47,7 +88,17 @@ def clean_env(base, config_dir, pending=None):
 
 
 def command_for(job):
-    claude = shutil.which("claude") or "claude"
+    # Never a bare "claude": Windows would look in the project folder first, and a
+    # cloned repo could ship its own claude.cmd. main() also stops shutil.which
+    # from searching the current directory (NoDefaultCurrentDirectoryInExePath).
+    claude = shutil.which("claude")
+    if not claude:
+        raise ValueError("claude is not on PATH")
+    try:
+        if Path(claude).resolve().is_relative_to(Path.cwd().resolve()):
+            raise ValueError("refusing to run %s from inside the project folder" % claude)
+    except (OSError, RuntimeError):
+        pass
     mode = job.get("mode")
     if mode == "new":
         prompt = job.get("prompt") or ""
@@ -137,6 +188,7 @@ def main(argv):
     if isinstance(created, bool) or not isinstance(created, (int, float)) \
             or not -60 <= time.time() - created <= MAX_AGE:
         return _fail("This launch request has expired. Send /new again.")
+    os.environ["NoDefaultCurrentDirectoryInExePath"] = "1"  # see command_for
     try:
         os.chdir(job["project_dir"])
         cmd, env = prepare(job, Path(argv[1]).stem)

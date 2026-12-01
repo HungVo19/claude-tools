@@ -146,6 +146,13 @@ def _message(st, project, cfg, uid, m, api):
         _command(st, project, cfg, m, api)
         return
     sid = _reply_target(st, m)
+    if sid is not None and not st.has_session(sid):
+        # its session is gone; after a /clear the topic's live session took over
+        alt = _topic_target(st, m)
+        if alt is None:
+            orphan(st, project, uid, text, m, api, ended=sid)
+            return
+        sid = alt
     if sid is None:
         sid = _topic_target(st, m)
     thread = _int(m.get("message_thread_id"))

@@ -106,7 +106,7 @@ def wait_for_answer(st, card_id, deadline, session, poll_fallback,
 
 
 def handle_permission(payload, project, st, session, api, now=time.time, clock=time.monotonic,
-                      sleep=time.sleep, poll_fallback=None, topic_fn=None):
+                      sleep=time.sleep, poll_fallback=None, topic_fn=None, send_fn=None):
     """Whole PermissionRequest flow. Returns the hook's stdout JSON, or ""."""
     card_id = None
     try:
@@ -143,6 +143,8 @@ def handle_permission(payload, project, st, session, api, now=time.time, clock=t
         _short(api)
 
         def send():
+            if send_fn:  # recovers a topic deleted or closed in the Telegram app
+                return send_fn(st, project, session, api, text, markup)
             topic = topic_fn(st, project, session, api) if topic_fn else session.get("topic_id")
             return api.call("sendMessage", chat_id=chat_id, text=text,
                             message_thread_id=topic, reply_markup=markup)

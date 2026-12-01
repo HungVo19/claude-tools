@@ -247,10 +247,22 @@ class StateTests(unittest.TestCase):
             s = state.ProjectState("p")
             t = s.dir / "taken" / "a"
             t.mkdir(parents=True)
-            (t / "000000000001.txt.deadbeef").write_text("stranded", encoding="utf-8")
+            f = t / "000000000001.txt.deadbeef"
+            f.write_text("stranded", encoding="utf-8")
+            os.utime(f, (1000, 1000))  # claimed long ago: its claimer crashed
             s.deliver("a", 2, "fresh")
             self.assertEqual(s.take_inbox("a"), ["stranded", "fresh"])
             self.assertEqual(list(t.iterdir()), [])
+
+    def test_fresh_claim_of_another_monitor_not_readopted(self):
+        with temp_data_dir():
+            s = state.ProjectState("p")
+            s.deliver("a", 1, "once")
+            got = s.claim_inbox("a")  # monitor A is printing it right now
+            self.assertEqual([t for _, t in got], ["once"])
+            self.assertEqual(s.take_inbox("a"), [])  # monitor B must not print it too
+            s.finish_taken([p for p, _ in got])
+            self.assertEqual(s.take_inbox("a", now=time.time() + 60), [])
 
     def test_take_inbox_read_error_keeps_file(self):
         with temp_data_dir():
@@ -259,7 +271,8 @@ class StateTests(unittest.TestCase):
             with mock.patch("pathlib.Path.read_text", side_effect=OSError):
                 self.assertEqual(s.take_inbox("a"), [])
             self.assertEqual(len(list((s.dir / "taken" / "a").iterdir())), 1)
-            self.assertEqual(s.take_inbox("a"), ["x"])
+            self.assertEqual(s.take_inbox("a"), [])  # our own fresh claim: retried later
+            self.assertEqual(s.take_inbox("a", now=time.time() + 60), ["x"])
 
     def test_path_guard(self):
         with temp_data_dir() as d:

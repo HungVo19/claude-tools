@@ -195,7 +195,7 @@ def _full_text(card):
 
 
 def _show_more(card, m, api):
-    _send_chunks(cards.redact(cards._clean(_full_text(card))[:cards.REDACT_INPUT_MAX]), m, api)
+    _send_chunks(cards.redact(cards.bound(_full_text(card))), m, api)
 
 
 def _send_chunks(rest, m, api):

@@ -8,7 +8,7 @@ import secrets
 import threading
 import time
 
-from . import cards, proc, router, state, waiter
+from . import cards, config, proc, router, state, waiter
 from .fsutil import read_json
 from .lock import PollLock
 from .telegram_api import Api, TelegramError, bot_id
@@ -61,6 +61,8 @@ def poll_once(project, cfg, api, lk, st, timeout=25):
                 pass  # one bad update must not stop the batch
         st.set_offset(uid + 1)
     lk.heartbeat()
+    if not lk.still_leader():  # the watchdog handed leadership on: the new leader sweeps
+        return routed
     try:
         sweep(st, api, project=project)
     except Exception:
@@ -88,10 +90,12 @@ def sweep(st, api, now=None, project=None):
         if st.close_card(c["card_id"], TERMINAL):
             _edit_terminal(api, c)
     # held text waits until the session's LAST open main card is closed (decision 14)
+    # A session that ended keeps its held text out of inbox/ (orphan_leftovers below).
     for sid in st.held_sessions():
-        if not st.open_cards(sid, main_only=True):
+        if st.has_session(sid) and not st.open_cards(sid, main_only=True):
             st.release_held(sid)
     chat = getattr(project, "chat_id", None)
+    _orphan_leftovers(st, api, chat, now)
     _offer_orphans(st, api, chat)
     _end_dead_sessions(st, chat, now)
     _close_ended_topics(st, api, chat, now)
@@ -136,6 +140,23 @@ def _offer_orphans(st, api, chat_id):
         router.send(api, chat, topic, text, {"inline_keyboard": rows})
 
 
+LEFTOVER_TEXT = ("⚠️ Not delivered: the session ended before it read this. "
+                 "It will be offered to the next session you start here.")
+
+
+def _orphan_leftovers(st, api, chat_id, now):
+    """Text that was "Sent" or "Held" for a session that then ended becomes orphan
+    text; tell the user once per sweep that it never arrived."""
+    try:
+        n = st.orphan_leftovers(now)
+    except Exception:
+        return
+    chat = router._int(chat_id)
+    if n and chat is not None:
+        router.send(api, chat, None, LEFTOVER_TEXT if n == 1 else
+                    LEFTOVER_TEXT.replace("this", "%d messages" % n, 1).replace("It will", "They will"))
+
+
 ENDED_TEXT = "⏹ Session ended."
 TOPICS_PER_SWEEP = 5  # network calls per sweep stay few, even after many sessions ended
 RETRY_AFTER = 60
@@ -168,10 +189,13 @@ def _end_dead_sessions(st, chat_id, now):
     been seen dead twice, DEAD_AGAIN_AFTER apart (one wrong verdict costs nothing)."""
     for s in st.all_sessions():
         sid, pid, start = s.get("session_id"), s.get("claude_pid"), s.get("claude_start")
-        if not isinstance(sid, str) or start is None:
+        if not isinstance(sid, str) or not isinstance(pid, int) or isinstance(pid, bool):
             continue
         seen = _num(s.get("dead_seen_at"))
-        if proc.is_alive(pid, start):
+        # No start time (unreadable at registration): only a pid that no longer
+        # exists at all counts as dead; one that exists might be the same claude.
+        alive = proc.is_alive(pid, start) if start is not None else proc.start_time(pid) is not None
+        if alive:
             if s.get("dead_seen_at") is not None:
                 st.update_session(sid, dead_seen_at=None)
             continue
@@ -266,6 +290,14 @@ def _intkey(k):
         return None
 
 
+def _config_stamp():
+    try:
+        st = config._file().stat()
+        return (st.st_mtime_ns, st.st_size)
+    except Exception:
+        return None
+
+
 class BotWorker(threading.Thread):
     """Leads one bot: acquire the lock (retrying every 3 s), then poll until
     `stop` is set or leadership is lost. A watchdog gives the lock up when no
@@ -338,11 +370,14 @@ class BotWorker(threading.Thread):
             return None
 
     def _loop(self):
-        cfg, project, api, loaded = None, self.project, None, 0.0
+        cfg, project, api, loaded, stamp = None, self.project, None, 0.0, None
         self._missing = 0
         while not self.stop.is_set():
-            if cfg is None or self._clock() - loaded >= RELOAD_EVERY:
-                loaded = self._clock()
+            # also reload at once when projects.json changed (tg add re-paired the
+            # bot: a stale chat or user id would drop every update meanwhile)
+            now_stamp = _config_stamp()
+            if cfg is None or self._clock() - loaded >= RELOAD_EVERY or now_stamp != stamp:
+                loaded, stamp = self._clock(), now_stamp
                 got = self._reload()
                 if got is _REMOVED:
                     return  # project removed from projects.json: stop leading this bot

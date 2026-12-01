@@ -179,8 +179,16 @@ def cmd_add(argv, api_factory, read_secret, wait_seconds, cwd, out):
     if not token:
         print("No token given.", file=out)
         return 1
+    config.check_writable()  # an unreadable projects.json: stop before the pairing wait
     cfg = config.load()
     existing = next((p for k, p in cfg.projects.items() if _same(k, root)), None)
+    other = next((p for k, p in cfg.projects.items() if not _same(k, root) and p.bot_token == token),
+                 None)
+    if other is not None:  # two leaders on one bot would fight over its updates (409)
+        print("This bot is already linked to %s (%s). Each project needs its own bot: "
+              "create another in @BotFather, or run 'tg remove' in %s first."
+              % (other.name, other.root, other.root), file=out)
+        return 1
     new_token = existing is not None and existing.bot_token != token
     if new_token:
         if (read_secret("Project already linked. Type 'yes' to replace: ") or "").strip() != "yes":
@@ -288,7 +296,10 @@ def _version_tuple(v):
 def claude_version():
     """Claude Code's version ("2.1.345") from `claude --version`, or None."""
     try:
-        exe = shutil.which("claude") or "claude"
+        os.environ["NoDefaultCurrentDirectoryInExePath"] = "1"  # never a claude.cmd in the project
+        exe = shutil.which("claude")
+        if not exe:
+            return None
         r = subprocess.run([exe, "--version"], capture_output=True, text=True,
                            timeout=VERSION_TIMEOUT, stdin=subprocess.DEVNULL)
         m = re.search(r"(?<![\d.])(\d+)\.(\d+)\.(\d+)(?![\d.])", r.stdout or "")
@@ -333,6 +344,9 @@ def main(argv, api_factory=Api, read_secret=getpass.getpass, wait_seconds=300,
         return _run(argv, api_factory, read_secret, wait_seconds, cwd, out)
     except KeyboardInterrupt:
         print("Cancelled; nothing was saved.", file=out)
+        return 1
+    except config.ConfigError as e:
+        print("Error: %s" % e, file=out)
         return 1
     except Exception as e:
         print("Error: %s" % (str(e) if isinstance(e, OSError) else type(e).__name__), file=out)

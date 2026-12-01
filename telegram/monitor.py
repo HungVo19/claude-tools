@@ -47,6 +47,11 @@ _CTRL_RE = re.compile(r"[\x00-\x08\x0a-\x1f\x7f-\x9f]")  # keeps tab (\x09)
 
 _ANCESTORS = None  # our parent chain never changes
 
+# Set by run-monitor.sh: the Windows pid of the shell that started it. Git Bash
+# can start the launcher from a short-lived fork, so our own Windows parent chain
+# may end at a bash whose parent is gone; this pid's chain still reaches claude.
+SHELL_PID_ENV = "CT_MONITOR_SHELL_PID"
+
 
 _TOKENS = set()  # configured bot tokens, scrubbed from every log line
 
@@ -102,7 +107,7 @@ def format_line(secret, text):
 def _own_ancestors():
     global _ANCESTORS
     if not _ANCESTORS:
-        _ANCESTORS = list(proc.ancestors(os.getpid()) or [])
+        _ANCESTORS = _ancestors(proc.ancestors, _shell_pid_from_env(), proc.start_time)
     return _ANCESTORS
 
 
@@ -224,16 +229,23 @@ class _Workers:
 
 
 def run(stop, out=sys.stdout, tick=1.0, clock=time.monotonic, cfg_loader=None,
-        worker_factory=None, ancestors_fn=None, alive_fn=None, names_fn=None, wait=None):
-    """Loop once per tick until `stop` is set or our claude process is gone."""
+        worker_factory=None, ancestors_fn=None, alive_fn=None, names_fn=None, wait=None,
+        shell_pid=None, start_fn=None):
+    """Loop once per tick until `stop` is set or our claude process is gone.
+    `shell_pid` defaults to the launcher's SHELL_PID_ENV hint."""
     cfg_loader = cfg_loader or config.load
     worker_factory = worker_factory or BotWorker
     ancestors_fn = ancestors_fn or proc.ancestors
     alive_fn = alive_fn or proc.is_alive
     names_fn = names_fn or proc.image_names
     wait = wait or stop.wait
+    start_fn = start_fn or proc.start_time
+    if shell_pid is None:
+        shell_pid = _shell_pid_from_env()
+        os.environ.pop(SHELL_PID_ENV, None)  # it names our shell: don't hand it to /new tabs
 
-    anc = _ancestors(ancestors_fn)  # our parent chain never changes; retried only if empty
+    # Our parent chain never changes; retried until it names a claude or finds a session.
+    anc = _ancestors(ancestors_fn, shell_pid, start_fn)
     named = _claude_by_name(anc, names_fn)
     claude = named  # replaced by the session's pair once found
 
@@ -251,8 +263,9 @@ def run(stop, out=sys.stdout, tick=1.0, clock=time.monotonic, cfg_loader=None,
                 _log_exc("workers")
             try:
                 if resolved is None or now - resolved >= RESOLVE_EVERY:
-                    if resolved is not None and not anc:  # the startup lookup failed: retry
-                        anc = _ancestors(ancestors_fn)
+                    if resolved is not None and (not anc or (named is None and found is None)):
+                        # the startup lookup failed or the hinted shell wasn't readable: retry
+                        anc = _ancestors(ancestors_fn, shell_pid, start_fn)
                         named = _claude_by_name(anc, names_fn)
                         if found is None:
                             claude = named
@@ -279,12 +292,32 @@ def run(stop, out=sys.stdout, tick=1.0, clock=time.monotonic, cfg_loader=None,
         workers.stop_all()
 
 
-def _ancestors(ancestors_fn):
+def _shell_pid_from_env():
     try:
-        return [tuple(a) for a in ancestors_fn(os.getpid()) or []]
+        pid = int(os.environ.get(SHELL_PID_ENV, "").strip())
+        return pid if pid > 0 else None
+    except Exception:
+        return None
+
+
+def _ancestors(ancestors_fn, shell_pid=None, start_fn=None):
+    """Our (pid, start) chain, nearest first. When the launcher's shell isn't in
+    it (Git Bash cut the chain), that shell and its own chain are appended."""
+    try:
+        anc = [tuple(a) for a in ancestors_fn(os.getpid()) or []]
     except Exception:
         _log_exc("ancestors")
-        return []
+        anc = []
+    try:
+        if shell_pid and shell_pid != os.getpid() and all(p != shell_pid for p, _ in anc):
+            st = start_fn(shell_pid) if start_fn else None
+            own = start_fn(os.getpid()) if start_fn else None
+            # the shell started us, so it is older; a newer process has reused its pid
+            if st is not None and (own is None or st < own):
+                anc = anc + [(shell_pid, st)] + [tuple(a) for a in ancestors_fn(shell_pid) or []]
+    except Exception:
+        _log_exc("shell ancestors")
+    return anc
 
 
 def _deliver(found, cfg, anc, named, out):
@@ -302,15 +335,22 @@ def _deliver(found, cfg, anc, named, out):
         st, cur = found
     if not valid_secret(cur.get("secret")):
         return (st, cur)  # leave the inbox for when a SessionStart sets a secret
-    texts = st.take_inbox(cur["session_id"])
-    if texts:
+    got = st.claim_inbox(cur["session_id"])
+    if got:
         try:  # the user is away: this turn ends with "Finished" (hook.py)
             st.update_session(cur["session_id"], telegram_delivered_at=time.time())
         except Exception:
             _log_exc("turn flag")
-        for text in texts:
-            out.write(format_line(cur["secret"], text) + "\n")
-        out.flush()
+        done = []
+        try:
+            for path, text in got:
+                out.write(format_line(cur["secret"], text) + "\n")
+                out.flush()
+                done.append(path)  # printed: safe to drop
+        finally:
+            # A failed write leaves the rest claimed in taken/, re-adopted later
+            # (STALE_CLAIM) or turned into orphan text once the session ends.
+            st.finish_taken(done)
     return (st, cur)
 
 

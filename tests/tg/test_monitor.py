@@ -413,6 +413,105 @@ class RunTests(unittest.TestCase):
             h = Harness(ticks=100, on_tick=on_tick, alive=alive, names=names).run()
             self.assertLess(h.n, 10)
 
+    def _run_with_shell_hint(self, hint, ticks=3, alive=None, on_tick=None):
+        """Git Bash cut our parent chain: own ancestors end at a bash whose
+        parent is gone; the launcher's hint pid (777) still leads to claude."""
+        chains = {os.getpid(): [(4242, 50)], 777: [CLAUDE, (1, 5)]}
+        names = lambda: {4242: "bash.exe", 777: "bash.exe", CLAUDE[0]: "claude.exe",
+                         1: "explorer.exe"}
+        h = Harness(make_cfg("D:/p/a"), ticks=ticks, alive=alive, names=names, on_tick=on_tick)
+        monitor.run(h.stop, out=h.out, tick=1.0, clock=h.clock, cfg_loader=h.loader,
+                    worker_factory=h.factory, ancestors_fn=lambda pid: list(chains.get(pid, [])),
+                    alive_fn=h.alive, names_fn=h.names, wait=h.wait,
+                    shell_pid=hint, start_fn=lambda pid: 60 if pid == 777 else None)
+        return h
+
+    def test_broken_parent_chain_found_through_shell_hint(self):
+        with temp_data_dir():
+            st = st_for("D:/p/a")
+            put(st, "s1")
+            st.deliver("s1", 10, "hello")
+            h = self._run_with_shell_hint(777)
+            self.assertEqual(h.lines(), ["Telegram reply from the user [%s]: hello" % SECRET])
+
+    def test_broken_parent_chain_without_hint_delivers_nothing(self):
+        with temp_data_dir():
+            st = st_for("D:/p/a")
+            put(st, "s1")
+            st.deliver("s1", 10, "hello")
+            self.assertEqual(self._run_with_shell_hint(None).lines(), [])
+
+    def test_shell_hint_lets_monitor_exit_when_claude_dies(self):
+        with temp_data_dir():
+            dead = {"v": False}
+
+            def on_tick(n):
+                if n == 3:
+                    dead["v"] = True
+
+            h = self._run_with_shell_hint(
+                777, ticks=100, on_tick=on_tick,
+                alive=lambda pid, start: not ((pid, start) == CLAUDE and dead["v"]))
+            self.assertLess(h.n, 10)
+
+    def test_shell_hint_ignored_when_already_an_ancestor_or_unknown(self):
+        self.assertEqual(monitor._ancestors(lambda pid: [(4242, 50), CLAUDE], 4242,
+                                            lambda pid: 50), [(4242, 50), CLAUDE])
+        self.assertEqual(monitor._ancestors(lambda pid: [(4242, 50)], 999,
+                                            lambda pid: None), [(4242, 50)])
+
+    def test_shell_hint_with_reused_pid_rejected(self):
+        """A hinted pid younger than us was reused by an unrelated process."""
+        starts = {os.getpid(): 50, 777: 70}
+        self.assertEqual(monitor._ancestors(lambda pid: [] if pid == os.getpid() else [CLAUDE],
+                                            777, starts.get), [])
+        starts[777] = 40
+        self.assertEqual(monitor._ancestors(lambda pid: [] if pid == os.getpid() else [CLAUDE],
+                                            777, starts.get), [(777, 40), CLAUDE])
+
+    def test_shell_hint_used_when_own_lookup_raises(self):
+        def anc_fn(pid):
+            if pid == os.getpid():
+                raise OSError("snapshot failed")
+            return [CLAUDE]
+        with temp_data_dir():  # the failure is logged to monitor.log
+            self.assertEqual(monitor._ancestors(anc_fn, 777, lambda pid: 40 if pid == 777 else None),
+                             [(777, 40), CLAUDE])
+
+    def test_unreadable_shell_hint_retried(self):
+        """Startup can't read the hinted shell, but the cut chain isn't empty: still retry."""
+        with temp_data_dir():
+            st = st_for("D:/p/a")
+            put(st, "s1")
+            st.deliver("s1", 10, "hello")
+            calls = []
+
+            def start_fn(pid):
+                if pid == 777:
+                    calls.append(pid)
+                    return None if len(calls) == 1 else 60
+                return None
+
+            chains = {os.getpid(): [(4242, 50)], 777: [CLAUDE, (1, 5)]}
+            names = lambda: {4242: "bash.exe", 777: "bash.exe", CLAUDE[0]: "claude.exe"}
+            h = Harness(make_cfg("D:/p/a"), ticks=8, names=names)
+            monitor.run(h.stop, out=h.out, tick=1.0, clock=h.clock, cfg_loader=h.loader,
+                        worker_factory=h.factory, ancestors_fn=lambda pid: list(chains.get(pid, [])),
+                        alive_fn=h.alive, names_fn=h.names, wait=h.wait,
+                        shell_pid=777, start_fn=start_fn)
+            self.assertEqual(h.lines(), ["Telegram reply from the user [%s]: hello" % SECRET])
+
+    def test_shell_pid_env_removed_after_reading(self):
+        with temp_data_dir(), mock.patch.dict(os.environ, {monitor.SHELL_PID_ENV: "777"}):
+            h = Harness(ticks=1).run()
+            self.assertNotIn(monitor.SHELL_PID_ENV, os.environ)
+            self.assertEqual(h.n, 1)
+
+    def test_shell_pid_from_env(self):
+        for raw, want in (("777", 777), ("", None), ("x", None), ("0", None), ("-3", None)):
+            with mock.patch.dict(os.environ, {monitor.SHELL_PID_ENV: raw}):
+                self.assertEqual(monitor._shell_pid_from_env(), want, raw)
+
     def test_unmatched_and_unnamed_never_exits_on_its_own(self):
         with temp_data_dir():
             h = Harness(ticks=50, alive=lambda pid, start: False).run()
@@ -426,7 +525,7 @@ class RunTests(unittest.TestCase):
             token = "123456:SECRETTOKEN" + "x" * 30
             cfg = make_cfg("D:/p/a")
             cfg.projects["D:/p/a"].bot_token = token
-            with mock.patch.object(state.ProjectState, "take_inbox",
+            with mock.patch.object(state.ProjectState, "claim_inbox",
                                    side_effect=RuntimeError("boom " + token)):
                 h = Harness(cfg, ticks=3).run()
             self.assertEqual(h.out.getvalue(), "")

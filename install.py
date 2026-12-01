@@ -29,8 +29,15 @@ HOME = Path.home()
 DEST = HOME / ".claude-tools"
 WINDOWS = os.name == "nt"
 MACOS = sys.platform == "darwin"
+def _real_python_on_path() -> bool:
+    """A python.exe on PATH that isn't the Microsoft Store stub (which only offers
+    to install Python, and is all a fresh machine with the py launcher may have)."""
+    found = shutil.which("python")
+    return bool(found) and "windowsapps" not in (part.lower() for part in Path(found).parts)
+
+
 if WINDOWS:
-    PY = "python" if shutil.which("python") else "py -3"
+    PY = "python" if _real_python_on_path() else "py -3"
 else:
     PY = "python3"
 
@@ -390,6 +397,10 @@ LAUNCHER = "run-monitor.sh"  # next to monitor.py; rewritten by every install
 def launcher_text(code: Path) -> str:
     python, monitor = _bash_dq(real_python()), _bash_dq((code / "monitor.py").as_posix())
     return ("#!/bin/sh\n# Written by install.py on every install: which Python runs the Telegram monitor.\n"
+            "# Git Bash may start this script from a short-lived fork, cutting the Windows parent\n"
+            "# chain; the parent shell's Windows pid lets the monitor still find its claude.\n"
+            'CT_MONITOR_SHELL_PID="$(cat "/proc/$PPID/winpid" 2>/dev/null)"\n'
+            "export CT_MONITOR_SHELL_PID\n"
             f'exec "{python}" "{monitor}"\n')
 
 
@@ -566,6 +577,12 @@ def _gitignored(src: Path) -> set[Path]:
     """Files and folders under src that .gitignore excludes; empty when src is not
     in a git checkout (an unzipped copy, which already left them out) or git is missing."""
     try:
+        # only this repo's own rules: an unzipped copy inside some other checkout
+        # must not lose files to that checkout's .gitignore
+        top = subprocess.run(["git", "-C", str(src), "rev-parse", "--show-toplevel"],
+                             capture_output=True, text=True, timeout=30)
+        if top.returncode != 0 or not top.stdout.strip()                 or Path(top.stdout.strip()).resolve() != src.resolve().parent:  # repo/<tool>
+            return set()
         r = subprocess.run(["git", "-C", str(src), "ls-files", "-z", "--others", "--ignored",
                             "--exclude-standard", "--directory", "--", "."],
                            capture_output=True, timeout=30)
@@ -589,14 +606,36 @@ def copy_tree(src: Path, dst: Path) -> None:
     shutil.copytree(src, dst, dirs_exist_ok=True, ignore=ignore)
 
 
+def replace_tree(src: Path, dst: Path, keep: tuple = ()) -> None:
+    """Copy src over dst in place, then drop files the new copy doesn't have.
+    Never deletes dst first: running sessions' hooks point at files in it, and a
+    missing hook script makes Python exit 2, which Claude Code treats as blocking."""
+    copy_tree(src, dst)
+    fresh = set()
+    for folder, _, names in os.walk(src):
+        rel = Path(folder).relative_to(src)
+        fresh.update(rel / n for n in names)
+    for folder, dirs, names in os.walk(dst, topdown=False):
+        rel = Path(folder).relative_to(dst)
+        for n in names:
+            if rel / n not in fresh and (rel / n).as_posix() not in keep:
+                try:
+                    (Path(folder) / n).unlink()
+                except OSError:
+                    pass
+        try:
+            Path(folder).rmdir()  # only when empty
+        except OSError:
+            pass
+
+
 def install_telegram(add_path: bool) -> None:
     code = DEST / "telegram"
     try:
         old_launcher = (code / LAUNCHER).read_text(encoding="utf-8")
     except (OSError, ValueError):
         old_launcher = None
-    shutil.rmtree(code, ignore_errors=True)  # code only; user data lives in telegram-data
-    copy_tree(REPO / "telegram", code)
+    replace_tree(REPO / "telegram", code, keep=(LAUNCHER,))  # user data lives in telegram-data
     write_monitor_launcher(code, old_launcher)
     fill_monitor_template(code)
     ensure_data_dir()
@@ -620,13 +659,26 @@ def install_telegram(add_path: bool) -> None:
             register_plugin(d)  # after the settings edit, so our .bak holds the user's original
 
 
+STUB_HOOK = ("# Left by install.py --uninstall: sessions started before the uninstall still\n"
+             "# run this hook until they restart. It does nothing. Safe to delete.\n")
+
+
 def uninstall_telegram(purge: bool, touch_path: bool = True) -> None:
     for d in config_dirs():
         if edit_settings(d, lambda data: remove_hooks(data, TELEGRAM_MARKERS)):
             unregister_plugin(d)
             edit_settings(d, prune_plugin_keys)  # the CLI leaves both keys behind as {}
     remove_shim("tg", touch_path)
-    shutil.rmtree(DEST / "telegram", ignore_errors=True)
+    code = DEST / "telegram"
+    shutil.rmtree(code, ignore_errors=True)
+    # Sessions started before this keep calling hook.py until restarted; a missing
+    # script would exit 2 and block their Stop. Leave a stub that exits 0.
+    try:
+        code.mkdir(parents=True, exist_ok=True)
+        (code / "hook.py").write_text(STUB_HOOK, encoding="utf-8", newline="\n")
+        print(f"  = left a no-op {code / 'hook.py'} for sessions still running (safe to delete)")
+    except OSError:
+        pass
     if purge:
         shutil.rmtree(DATA_DIR, ignore_errors=True)
         print(f"  - purged {DATA_DIR}")
