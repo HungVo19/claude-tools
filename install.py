@@ -49,7 +49,7 @@ TOOLS = {
 }
 # Commands containing these belong to us (old D:/claude-notify paths included, to migrate them).
 NOTIFY_MARKERS = ("/.claude-tools/notify/", "claude-notify/notify.")
-STATUSLINE_MARKERS = ("statusline.py",)
+STATUSLINE_MARKERS = ("/.claude-tools/statusline/statusline.py",)  # the only path we ever wrote
 NOTIFY_EVENTS = ("Stop", "Notification")
 TELEGRAM_MARKERS = ("/.claude-tools/telegram/",)
 TELEGRAM_EVENTS = ("SessionStart", "SessionEnd", "Stop", "Notification", "UserPromptSubmit",

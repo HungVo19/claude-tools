@@ -366,6 +366,56 @@ class LockingTests(unittest.TestCase):
         self.assertNotIn("createForumTopic", [m for m, _ in api.calls])
 
 
+class LeftoverRiskTests(unittest.TestCase):
+    def test_slow_topic_setup_still_posts_the_card_in_general(self):
+        import threading
+        import hook
+        from bridge import waiter
+        from tests.tg.test_hook_waiter import (Ticker, claim_on, fixture, run_waiter,
+                                                sent_api, setup as wsetup)
+        release = threading.Event()
+
+        def slow_topic(st, project, session, api):
+            release.wait(5)  # reopen/rename/create taking longer than the slot
+            return 31
+
+        with temp_data_dir(), unittest.mock.patch.object(waiter, "NET_TIMEOUT", 0.3):
+            project, st, session = wsetup()
+            api = sent_api()
+            out = run_waiter(fixture("permission_bash.json"), project, st, session, api,
+                             Ticker(claim_on(st, 1, {"action": "a", "text": None})),
+                             topic_fn=slow_topic, send_fn=hook.send_message)
+            release.set()
+            sends = [p for m, p in api.calls if m == "sendMessage"]
+            self.assertEqual(len(sends), 1)
+            self.assertIsNone(sends[0]["message_thread_id"])
+            self.assertTrue(out)  # answered: the card went out and was used
+
+    def test_one_completion_closes_one_card(self):
+        import hook
+        with temp_data_dir():
+            project, cfg, st = setup()
+            add_session(st, "s1")
+            h = hook.input_hash({"command": "ls"})
+            a = add_card(st, "s1", input_hash=h)
+            b = add_card(st, "s1", input_hash=h)
+            card = st.get_card(a)
+            hook._tool_done(st, {"tool_name": card["tool_name"], "tool_input": card["tool_input"],
+                                 "agent_id": None}, "s1")
+            self.assertEqual(sum(st.is_closed(c) for c in (a, b)), 1)
+
+    def test_topic_not_created_without_budget_to_see_the_answer(self):
+        import hook
+        from tests.tg.test_topic_lifecycle import setup_project, start
+        self.enterContext(temp_data_dir())
+        project, st = setup_project()
+        sid = start(st)
+        api = hook._Budgeted(FakeApi({"createForumTopic": [{"message_thread_id": 9}]}),
+                             time.time() + 0.5)
+        self.assertEqual(hook._topic(st, project, st.get_session(sid), api), (None, True))
+        self.assertNotIn("createForumTopic", [m for m, _ in api.api.calls])
+
+
 class TranscriptTests(unittest.TestCase):
     def test_deep_nesting_is_a_bad_line_not_a_crash(self):
         self.assertIsNone(transcripts._parse_line(b"[" * 100000))

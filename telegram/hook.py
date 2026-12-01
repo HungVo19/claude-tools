@@ -217,7 +217,16 @@ def _claim_marker(path, stale):
     return False
 
 
+CREATE_MIN_BUDGET = 1.0  # seconds left that a topic creation needs to see its answer
+
+
 def _create_topic(st, project, session, api):
+    # Telegram can't list a chat's topics: one created but whose answer we never
+    # read (the budget ran out, the process exited) is never recorded or closed.
+    # So only start a creation that has time to finish; else General this once.
+    deadline = getattr(api, "deadline", None)
+    if isinstance(deadline, (int, float)) and deadline - time.time() < CREATE_MIN_BUDGET:
+        return None, True
     name = topic_name(st, session)
     try:
         topic = api.call("createForumTopic", chat_id=project.chat_id, name=name)["message_thread_id"]
@@ -476,12 +485,22 @@ def _blocked(p):
 
 
 def _tool_done(st, p, sid):
+    """One tool finished: close ONE matching open card (the oldest). Two identical
+    parallel calls have two cards; the other one's dialog is still open."""
     h = input_hash(p.get("tool_input"))
     agent = p.get("agent_id") or None
-    for c in st.open_cards(sid):
-        if ((c.get("agent_id") or None) == agent and c.get("tool_name") == p.get("tool_name")
-                and c.get("input_hash") == h):
-            st.close_card(c["card_id"], "answered at the terminal")
+    matches = [c for c in st.open_cards(sid)
+               if (c.get("agent_id") or None) == agent and c.get("tool_name") == p.get("tool_name")
+               and c.get("input_hash") == h]
+    for c in sorted(matches, key=_card_age):
+        if st.close_card(c["card_id"], "answered at the terminal"):
+            return  # one completion, one card (a lost race: try the next)
+
+
+def _card_age(c):
+    t = c.get("created")
+    return (t if isinstance(t, (int, float)) and not isinstance(t, bool) else float("inf"),
+            str(c.get("card_id")))
 
 
 def _session_end(st, project, p, sid):

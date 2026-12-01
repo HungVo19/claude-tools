@@ -142,10 +142,17 @@ def handle_permission(payload, project, st, session, api, now=time.time, clock=t
 
         _short(api)
 
+        # Topic setup (reopen, rename, create: several calls) gets its own time
+        # slot, so it can never overrun the card's send: a send still running
+        # after _net gave up would post live buttons for a card already closed.
+        topic_ok = True
+        if topic_fn:
+            topic_ok, _ = _net(lambda: topic_fn(st, project, session, api))
+
         def send():
-            if send_fn:  # recovers a topic deleted or closed in the Telegram app
+            if send_fn and topic_ok:  # recovers a topic deleted or closed in the Telegram app
                 return send_fn(st, project, session, api, text, markup)
-            topic = topic_fn(st, project, session, api) if topic_fn else session.get("topic_id")
+            topic = session.get("topic_id") if topic_ok else None  # slow setup: General
             return api.call("sendMessage", chat_id=chat_id, text=text,
                             message_thread_id=topic, reply_markup=markup)
         ok, res = _net(send)

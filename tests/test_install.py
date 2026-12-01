@@ -77,6 +77,17 @@ class InstallTest(_StubCheck, unittest.TestCase):
         run_install(self.home, "--uninstall", "telegram")
         self.assertEqual(json.loads(self.settings.read_text(encoding="utf-8")), foreign)
 
+    def test_users_own_statusline_py_is_not_ours(self):
+        mine = {"statusLine": {"type": "command", "command": "python D:/me/tools/statusline.py"}}
+        self.settings.write_text(json.dumps(mine), encoding="utf-8")
+        r = run_install(self.home, "statusline")
+        self.assertIn("replacing existing statusLine: python D:/me/tools/statusline.py", r.stdout)
+        run_install(self.home, "--uninstall", "statusline")
+        self.assertNotIn("statusLine", json.loads(self.settings.read_text(encoding="utf-8")))
+        self.settings.write_text(json.dumps(mine), encoding="utf-8")
+        run_install(self.home, "--uninstall", "statusline")  # never ours: left alone
+        self.assertEqual(json.loads(self.settings.read_text(encoding="utf-8")), mine)
+
     def test_bak_holds_original_after_all(self):
         original = json.dumps({"theme": "dark", "hooks": {}}, indent=1).encode()
         self.settings.write_bytes(original)
