@@ -352,6 +352,19 @@ def conversation_tap(st, project, key, ref, action):
     return done, done, None
 
 
+def resume_closed(st, project, sid, text):
+    """Reopens the ended session `sid` with `text` (an orphan's "Resume" button).
+    Returns (started, text to show)."""
+    busy = _busy(st, project, sid) if transcripts.valid_session_id(sid) else None
+    if busy:
+        return False, busy
+    found = transcripts.find_conversation(sid)
+    if found is None:
+        return False, "That conversation is no longer on this PC"
+    done = resume(st, project, sid, found[0], found[1], text)
+    return done.startswith("▶"), done
+
+
 def resume(st, project, sid, config_dir, cwd, text=""):
     """Parks `text` for the resumed session's SessionStart hook, writes a resume
     job, opens the tab and marks the session as opening. Returns the text to show."""

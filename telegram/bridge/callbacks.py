@@ -18,6 +18,7 @@ _OPTION = re.compile(r"q(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,3})")
 _TYPED = re.compile(r"t(0|[1-9][0-9]{0,3})")
 _PICK = re.compile(r"w(0|[1-9][0-9]{0,3})")
 _NEW = re.compile(r"n(0|[1-9][0-9]{0,3})")
+_FIN_OPTION = re.compile(r"o([1-9][0-9]?)")
 _PROMPTS = {"n": ("n", "Reply with your note:"), "pr": ("pr", "Reply with your feedback:")}
 
 
@@ -38,12 +39,12 @@ class _Answer:
 def handle(st, project, uid, cq, api):
     answer = _Answer(api, cq.get("id"))
     try:
-        _dispatch(st, project, cq, answer, api)
+        _dispatch(st, project, uid, cq, answer, api)
     finally:
         answer()
 
 
-def _dispatch(st, project, cq, answer, api):
+def _dispatch(st, project, tap_uid, cq, answer, api):
     parsed = cards.decode_cb(cq.get("data"))
     if parsed is None:
         answer(NOT_AVAILABLE)
@@ -56,8 +57,9 @@ def _dispatch(st, project, cq, answer, api):
         return
     ref = st.get_record("refs", key)
     if ref is not None:
-        _ref(st, project, key, ref, action, m, answer, api)
-    elif action in ("x", "m") or _PICK.fullmatch(action) or _NEW.fullmatch(action):
+        _ref(st, project, key, ref, action, m, answer, api, tap_uid)
+    elif action in ("x", "m") or _PICK.fullmatch(action) or _NEW.fullmatch(action) \
+            or _FIN_OPTION.fullmatch(action):
         answer("Expired")
     else:
         answer(CLOSED)
@@ -211,15 +213,17 @@ def _send_chunks(rest, m, api):
 
 # refs: "which session?", orphan and /new account keyboards
 
-def _ref(st, project, key, ref, action, m, answer, api):
+def _ref(st, project, key, ref, action, m, answer, api, tap_uid=None):
     kind, uid, text = ref.get("type"), router._int(ref.get("update_id")), ref.get("text")
     chat, mid = router._d(m.get("chat")).get("id"), m.get("message_id")
-    if kind == "more":  # a long "Finished" message's rest (stored redacted)
-        if action != "m" or not isinstance(text, str):
+    if kind in ("finished", "more"):  # a "Finished" message ("more": before option buttons)
+        if action == "m" and isinstance(text, str) and text:  # its middle, stored redacted
+            answer()
+            _send_chunks(text, m, api)
+        elif _FIN_OPTION.fullmatch(action) and kind == "finished":
+            _finished_option(st, project, key, ref, action[1:], router._int(tap_uid), m, answer, api)
+        else:
             answer(NOT_AVAILABLE)
-            return
-        answer()
-        _send_chunks(text, m, api)
         return
     if kind in ("continue", "resume"):
         from . import commands
@@ -256,6 +260,9 @@ def _ref(st, project, key, ref, action, m, answer, api):
         router.call(api, "editMessageText", chat_id=chat, message_id=mid,
                     text=str(m.get("text") or "") + "\n\n→ Discarded")
         return
+    if action == "r" and kind == "orphan":
+        _resume_orphan(st, project, key, ref, uid, text, m, answer, api)
+        return
     if action == "n" and kind == "orphan":
         if uid is None or not isinstance(text, str):
             answer(NOT_AVAILABLE)
@@ -283,6 +290,46 @@ def _ref(st, project, key, ref, action, m, answer, api):
     done = router.outcome_text(res, label)
     answer(done)
     router.call(api, "editMessageText", chat_id=chat, message_id=mid, text=done)
+
+
+def _resume_orphan(st, project, key, ref, uid, text, m, answer, api):
+    """"Resume <session>" on an orphan: reopen the ended session with the text."""
+    sid = ref.get("resume_sid")
+    if uid is None or not isinstance(text, str) or not isinstance(sid, str):
+        answer(NOT_AVAILABLE)
+        return
+    from . import commands
+    ok, done = commands.resume_closed(st, project, sid, text)
+    if not ok:
+        answer(done)  # the other buttons still work
+        return
+    st.del_record("refs", key)
+    st.remove_orphan(uid)
+    answer("Resuming")
+    router.call(api, "editMessageText", chat_id=router._d(m.get("chat")).get("id"),
+                message_id=m.get("message_id"), text=str(m.get("text") or "") + "\n\n→ " + done)
+
+
+def _finished_option(st, project, key, ref, num, uid, m, answer, api):
+    """A tap on a numbered choice of a "Finished" message: the option goes to the
+    session as if typed ("2. label"). One tap per message, then the buttons go."""
+    raw = ref.get("options") if isinstance(ref.get("options"), list) else []
+    opts = {o[0]: o[1] for o in raw if isinstance(o, list) and len(o) == 2
+            and isinstance(o[0], str) and isinstance(o[1], str)}
+    sid = ref.get("session_id")
+    if not opts:
+        answer(CLOSED)
+        return
+    if num not in opts or not isinstance(sid, str) or uid is None:
+        answer(NOT_AVAILABLE)
+        return
+    rest = ref.get("text") if isinstance(ref.get("text"), str) else ""
+    st.put_record("refs", key, dict(ref, options=[]))
+    answer()
+    rows = [router.button("Show more", key, "m")] if rest else []
+    router.call(api, "editMessageReplyMarkup", chat_id=router._d(m.get("chat")).get("id"),
+                message_id=m.get("message_id"), reply_markup={"inline_keyboard": rows})
+    router.to_session(st, project, sid, uid, "%s. %s" % (num, opts[num]), m, api)
 
 
 def _offer(st, key, ref, action, m, answer, api):

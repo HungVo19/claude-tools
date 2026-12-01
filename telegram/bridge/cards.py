@@ -207,21 +207,161 @@ def plan_card(card_id, payload, label=""):
     return text, {"inline_keyboard": rows}
 
 
+# "Finished": Claude's last message, flattened for a phone
+
+TAIL_MAX = 1200    # UTF-16 units of a long reply's end kept on screen
+SNAP = 300         # move a cut to a line end when one is this close
+OPTION_MAX = 200   # chars of an option label kept for delivery
+OPTIONS_MAX = 8
+MARK_OPEN, MARK_CLOSE = "\n\n[… ", " …]\n\n"
+
+_FENCE = re.compile(r"\s*(```|~~~)")
+_TABLE_SEP = re.compile(r"\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*")
+_LINK = re.compile(r"\[([^\]\n]+)\]\(([^)\s]+)\)")
+_BOLD = re.compile(r"(?<!\*)\*\*(?![\s*])(.+?)(?<![\s*])\*\*(?!\*)")
+_HEADING = re.compile(r"\s{0,3}#{1,6}\s+")
+_BULLET = re.compile(r"(\s*)[-*+]\s+")
+_ITEM = re.compile(r"(\d{1,2})[.)]\s+(\S.*)")
+_CHOICE = re.compile(r"\b(which|prefer|choose|pick|option|approach|go with)\b", re.I)
+
+
+def _link(m):
+    text, url = m.group(1), m.group(2)
+    if not url.startswith(("http://", "https://")) or url == text:
+        return text
+    return "%s (%s)" % (text, url)
+
+
+def _inline(s):
+    # only real **bold** pairs: a redacted "token=***" keeps its stars
+    return _BOLD.sub(r"\1", _LINK.sub(_link, s)).replace("`", "")
+
+
+def _row(line):
+    cells = line.strip().replace("\\|", "\0").strip("|").split("|")
+    return " — ".join(c.strip().replace("\0", "|") for c in cells if c.strip())
+
+
+def _is_row(line):
+    return line.lstrip().startswith("|")
+
+
+def flatten(md):
+    """Markdown as plain text that reads well on a phone: no heading marks, bold,
+    backticks or link syntax; table rows as lines; code kept verbatim, indented."""
+    lines = _clean(md).splitlines()
+    out, in_code = [], False
+    for i, line in enumerate(lines):
+        s = line.rstrip()
+        if _FENCE.match(s):
+            in_code = not in_code
+            continue
+        if in_code:
+            out.append("  " + s)
+        elif _is_row(s) and _TABLE_SEP.fullmatch(s) and "-" in s:
+            continue
+        elif _is_row(s):
+            head = i + 1 < len(lines) and _TABLE_SEP.fullmatch(lines[i + 1].rstrip()) \
+                and "-" in lines[i + 1]
+            out.append(("" if head else "• ") + _inline(_row(s)))
+        else:
+            s = _HEADING.sub("", s, count=1) if _HEADING.match(s) else s
+            m = _BULLET.match(s)
+            if m:
+                s = m.group(1) + "• " + s[m.end():]
+            out.append(_inline(s))
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(out)).strip("\n")
+
+
+def find_options(text):
+    """[(number, label)] when the text ends by offering a numbered choice: the
+    last numbered list (1..n, 2 <= n <= 8, unindented) with at most two lines
+    after it, and either a question just before it or a "which/prefer/…"
+    question after it. [] otherwise: a list that is a summary gets no buttons."""
+    lines = text.splitlines()
+    runs, cur = [], None
+    for idx, line in enumerate(lines):
+        m = _ITEM.fullmatch(line)
+        if m:
+            if cur is not None and int(m.group(1)) == len(cur["items"]) + 1:
+                cur["items"].append((m.group(1), m.group(2).strip()))
+                cur["end"] = idx
+            else:
+                cur = {"start": idx, "end": idx, "items": [(m.group(1), m.group(2).strip())]}
+                runs.append(cur)
+        elif line.strip() and line[:1] not in (" ", "\t"):
+            cur = None
+    if not runs:
+        return []
+    run = runs[-1]
+    items = run["items"]
+    if items[0][0] != "1" or not 2 <= len(items) <= OPTIONS_MAX:
+        return []
+    after = [l for l in lines[run["end"] + 1:] if l.strip() and l[:1] not in (" ", "\t")]
+    if len(after) > 2:
+        return []
+    before = [l for l in lines[:run["start"]] if l.strip()]
+    asks = (before and before[-1].rstrip().endswith("?")) or \
+        any("?" in l and _CHOICE.search(l) for l in after)
+    if not asks:
+        return []
+    return [(n, label[:OPTION_MAX]) for n, label in items]
+
+
+def _cut_end(text, limit):
+    """The last `limit` UTF-16 units of text, without splitting a pair."""
+    if limit <= 0:
+        return ""
+    return text.encode("utf-16-le")[-limit * 2:].decode("utf-16-le", "ignore")
+
+
+def _marker(n, ref):
+    note = "%s characters not shown: tap Show more" if ref else "%s characters cut"
+    return MARK_OPEN + note % format(n, ",") + MARK_CLOSE
+
+
+def _head_tail(flat, room, ref):
+    """(head, middle, tail) of a text longer than room, sized so that
+    head + marker + tail fits in room; cuts move to line ends when close."""
+    budget = room - _u16(_marker(REDACT_INPUT_MAX * 10, ref))
+    tail_n = min(TAIL_MAX, max(0, budget) // 3)
+    head = _cut(flat, max(0, budget - tail_n))
+    nl = head.rfind("\n")
+    if nl > 0 and nl >= len(head) - SNAP:
+        head = head[:nl]
+    tail = _cut_end(flat, tail_n)
+    nl = tail.find("\n")
+    if 0 <= nl < SNAP:
+        tail = tail[nl + 1:]
+    return head, flat[len(head):len(flat) - len(tail)], tail
+
+
 def finished_text(label, last_message, card_id=None):
-    text, markup, _ = finished_parts(label, last_message, card_id)
+    text, markup, _, _ = finished_parts(label, last_message, card_id)
     return text, markup
 
 
 def finished_parts(label, last_message, ref=None):
-    """(text, markup, rest): the "Finished" message, and the redacted part of
-    the reply it had no room for ("" when it all fits). The "Show more" button
-    is added only when there is a rest and a `ref` to keep it under."""
+    """(text, markup, rest, options) for the "Finished" message.
+
+    The reply is redacted, then flattened. When it is too long, the message
+    keeps its start and its end (where Claude's conclusion and question are),
+    and `rest` is the middle, for "Show more". `options` is find_options() of
+    the reply. Buttons (one per option, then "Show more") need a `ref` to be
+    kept under."""
     prefix = _clean("✅ Finished — %s\n\n" % _clean(label)[:200])
-    text, cut = _compose(prefix, last_message)
+    flat = flatten(redact(_clean(last_message)[:REDACT_INPUT_MAX]))
+    options = find_options(flat)
+    room = max(0, min(BODY_LIMIT, MAX_TEXT - _u16(prefix)))
     rest = ""
-    if cut:
-        full = redact(_clean(last_message)[:REDACT_INPUT_MAX])
-        shown = text[len(prefix):-1]  # the body, without its "…"
-        rest = full[len(shown):]
-    markup = {"inline_keyboard": [_btn(ref, "Show more", "m")]} if rest and ref else None
-    return text, markup, rest
+    if _u16(flat) <= room:
+        body = flat
+    else:
+        head, rest, tail = _head_tail(flat, room, ref)
+        body = head + _marker(len(rest), ref) + tail
+    rows = []
+    if ref:
+        rows = [_btn(ref, _label("%s. %s" % (n, lab)), "o" + n) for n, lab in options]
+        if rest:
+            rows.append(_btn(ref, "Show more", "m"))
+    return prefix + body, ({"inline_keyboard": rows} if rows else None), rest, options

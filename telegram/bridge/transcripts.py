@@ -263,6 +263,29 @@ def _file(p, size, mtime, matches, now):
     return cwd, title, side
 
 
+def find_conversation(sid):
+    """(account dir, cwd) of conversation `sid`, or None when no account on this
+    PC has its transcript (or it names no cwd). One stat per project folder."""
+    if not valid_session_id(sid):
+        return None
+    for d in accounts.account_dirs():
+        try:
+            folders = [f for f in (Path(d) / "projects").iterdir() if f.is_dir()]
+        except OSError:
+            continue
+        for f in folders:
+            p = f / (sid + ".jsonl")
+            try:
+                if p.is_symlink() or not p.is_file():
+                    continue
+                cwd = _head(p, lambda c: True)[0]
+            except (OSError, ValueError):
+                continue
+            if cwd:
+                return str(d), cwd
+    return None
+
+
 def list_conversations(project_root, limit=5, offset=0, clock=time.monotonic):
     """This project's conversations, newest first, one per session id. Files
     are read newest first until `offset + limit` are found or the budget ends."""

@@ -20,7 +20,7 @@ import os
 import secrets
 import time
 
-from . import cards, proc
+from . import cards, proc, transcripts
 
 HELD = "⏸ Held until you answer the open card"
 HELP = ("This bot relays your Claude Code sessions for %s.\n\n"
@@ -148,8 +148,9 @@ def _message(st, project, cfg, uid, m, api):
     sid = _reply_target(st, m)
     if sid is None:
         sid = _topic_target(st, m)
-    if sid is None and st.topic_ended(_int(m.get("message_thread_id"))):
-        orphan(st, project, uid, text, m, api)  # its session ended: never another session's
+    thread = _int(m.get("message_thread_id"))
+    if sid is None and st.topic_ended(thread):  # its session ended: never another session's
+        orphan(st, project, uid, text, m, api, ended=_ended_sid(st, thread))
         return
     if sid is None:
         live = st.live_sessions()
@@ -203,7 +204,7 @@ def _topic_target(st, m):
 def to_session(st, project, sid, uid, text, m, api):
     res, label = deliver_text(st, sid, uid, text)
     if res == "closed":
-        orphan(st, project, uid, text, m, api)
+        orphan(st, project, uid, text, m, api, ended=sid)
     elif res != "dup":
         reply(api, m, outcome_text(res, label))
 
@@ -220,15 +221,40 @@ def _ask_which(st, uid, text, m, live, api):
     reply(api, m, "Which session?", {"inline_keyboard": _pick_rows(ref, live)})
 
 
-def orphan(st, project, uid, text, m, api):
-    """Decision 10: never delivered on its own. Offer the open sessions, a new one, or discard."""
+def _ended_sid(st, thread):
+    """The session an ended topic belonged to, or None."""
+    for rec in st.ended_topics():
+        if rec.get("topic_id") == thread and isinstance(rec.get("session_id"), str):
+            return rec["session_id"]
+    sid = st.closed_topics().get(str(thread), {}).get("session_id")
+    return sid if isinstance(sid, str) else None
+
+
+def _ended_label(st, sid):
+    s = st.get_session(sid)
+    if isinstance(s, dict):
+        return session_label(s)
+    for rec in st.ended_topics():
+        if rec.get("session_id") == sid and isinstance(rec.get("label"), str) and rec["label"]:
+            return rec["label"]
+    return "this session"
+
+
+def orphan(st, project, uid, text, m, api, ended=None):
+    """Decision 10: never delivered on its own. Offer to resume the session it was
+    meant for (`ended`, when known), the open sessions, a new one, or discard."""
     if not st.add_orphan(uid, {"text": text, "date": m.get("date")}):
         return  # this update was already turned into an orphan
     live = st.live_sessions()
     ref = secrets.token_hex(6)
-    st.put_record("refs", ref, {"type": "orphan", "update_id": uid, "text": text,
-                                "sids": [s["session_id"] for s in live]})
-    rows = _pick_rows(ref, live)
+    rec = {"type": "orphan", "update_id": uid, "text": text,
+           "sids": [s["session_id"] for s in live]}
+    rows = []
+    if transcripts.valid_session_id(ended) and ended not in rec["sids"]:
+        rec["resume_sid"] = ended
+        rows.append(button("↩ Resume " + _ended_label(st, ended), ref, "r"))
+    st.put_record("refs", ref, rec)
+    rows += _pick_rows(ref, live)
     rows.append(button("Start a new session", ref, "n"))
     rows.append(button("Discard", ref, "x"))
     head = ("That session has closed. Send it to another?" if live

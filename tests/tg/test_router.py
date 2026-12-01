@@ -320,6 +320,80 @@ class CallbackTests(unittest.TestCase):
             self.assertEqual(answers[0].get("text"), "Expired")
 
 
+class FinishedOptionTests(unittest.TestCase):
+    REF = "0123456789ab"
+
+    def put(self, st, text=""):
+        st.put_record("refs", self.REF, {"type": "finished", "session_id": "s1", "text": text,
+                                         "options": [["1", "Cache in memory"],
+                                                     ["2", "Cache on disk"]]})
+
+    def markups(self, api):
+        return [p["reply_markup"] for m, p in api.calls if m == "editMessageReplyMarkup"]
+
+    def test_tap_sends_the_option_to_the_session(self):
+        with temp_data_dir():
+            project, cfg, st = setup()
+            add_session(st, "s1", topic=31)
+            self.put(st)
+            api = FakeApi()
+            router.route(st, project, cfg, cb(1, self.REF + ":o2", thread=31), api)
+            self.assertEqual(inbox(st, "s1"), ["2. Cache on disk"])
+            self.assertIn("📨 Sent to s1", [p["text"] for p in sent(api)])
+            self.assertEqual(self.markups(api), [{"inline_keyboard": []}])
+
+    def test_buttons_answer_once(self):
+        with temp_data_dir():
+            project, cfg, st = setup()
+            add_session(st, "s1")
+            self.put(st)
+            router.route(st, project, cfg, cb(1, self.REF + ":o1"), FakeApi())
+            api = FakeApi()
+            router.route(st, project, cfg, cb(2, self.REF + ":o2"), api)
+            self.assertEqual(inbox(st, "s1"), ["1. Cache in memory"])
+            self.assertEqual(answers(api), [CLOSED])
+
+    def test_show_more_survives_an_option_tap(self):
+        with temp_data_dir():
+            project, cfg, st = setup()
+            add_session(st, "s1")
+            self.put(st, text="the middle")
+            api = FakeApi()
+            router.route(st, project, cfg, cb(1, self.REF + ":o1"), api)
+            rows = self.markups(api)[0]["inline_keyboard"]
+            self.assertEqual([cards.decode_cb(r[0]["callback_data"])[1] for r in rows], ["m"])
+            api = FakeApi()
+            router.route(st, project, cfg, cb(2, self.REF + ":m"), api)
+            self.assertEqual([p["text"] for p in sent(api)], ["the middle"])
+
+    def test_closed_session_turns_the_tap_into_an_orphan(self):
+        with temp_data_dir():
+            project, cfg, st = setup()
+            add_session(st, "s1", alive=False)
+            self.put(st)
+            api = FakeApi()
+            router.route(st, project, cfg, cb(1, self.REF + ":o1"), api)
+            self.assertEqual([o.get("text") for o in st.orphans()], ["1. Cache in memory"])
+            self.assertTrue(any("No open session" in p["text"] for p in sent(api)))
+
+    def test_unknown_option(self):
+        with temp_data_dir():
+            project, cfg, st = setup()
+            add_session(st, "s1")
+            self.put(st)
+            api = FakeApi()
+            router.route(st, project, cfg, cb(1, self.REF + ":o3"), api)
+            self.assertEqual(answers(api), ["Not available"])
+            self.assertEqual(inbox(st, "s1"), [])
+
+    def test_expired(self):
+        with temp_data_dir():
+            project, cfg, st = setup()
+            api = FakeApi()
+            router.route(st, project, cfg, cb(1, self.REF + ":o1"), api)
+            self.assertEqual(answers(api), ["Expired"])
+
+
 class TextTests(unittest.TestCase):
     def test_text_in_topic_delivered(self):
         with temp_data_dir():
@@ -394,8 +468,9 @@ class TextTests(unittest.TestCase):
             self.assertEqual(m["text"], "No open session for proj.")
             datas = [r[0]["callback_data"] for r in m["reply_markup"]["inline_keyboard"]]
             ref = datas[0].split(":")[0]
-            self.assertEqual(sorted(d.split(":")[1] for d in datas), ["n", "x"])
+            self.assertEqual(sorted(d.split(":")[1] for d in datas), ["n", "r", "x"])
             self.assertEqual(st.get_record("refs", ref)["type"], "orphan")
+            self.assertEqual(st.get_record("refs", ref)["resume_sid"], "gone")
             self.assertEqual(inbox(st, "gone"), [])
 
     def test_orphan_discard(self):

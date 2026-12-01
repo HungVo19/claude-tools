@@ -313,6 +313,22 @@ class BoundedScanTests(Fixture):
         self.assertTrue(p.exists())
 
 
+class FindConversationTests(Fixture):
+    def test_finds_account_and_cwd(self):
+        write(self.b, SID, [user("D:\\x\\proj\\sub")], self.now, folder="D--x-proj-sub")
+        self.assertEqual(transcripts.find_conversation(SID), (str(self.b), "D:\\x\\proj\\sub"))
+
+    def test_missing_or_bad_id(self):
+        write(self.a, SID, [user("D:\\x\\proj")], self.now)
+        self.assertIsNone(transcripts.find_conversation(SID.replace("1", "9")))
+        self.assertIsNone(transcripts.find_conversation("../" + SID))
+        self.assertIsNone(transcripts.find_conversation(None))
+
+    def test_transcript_without_cwd(self):
+        write(self.a, SID, [{"type": "summary"}, "not json"], self.now)
+        self.assertIsNone(transcripts.find_conversation(SID))
+
+
 class AgeTests(unittest.TestCase):
     def test_age(self):
         now = 1_000_000

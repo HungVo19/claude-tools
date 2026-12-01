@@ -64,7 +64,7 @@ While a card is open, text you send to that session is held ("⏸ Held until you
 
 ### Talking to a session
 
-Send text in a session's topic and it goes to that session. You can also reply to one of its messages. Text sent outside a topic goes to the only open session; with several open, the bot asks which one. Text sent when no session is open is kept, with buttons to start a new session with it or discard it. The next session of the project to start also offers it to you.
+Send text in a session's topic and it goes to that session. You can also reply to one of its messages. Text sent outside a topic goes to the only open session; with several open, the bot asks which one. Text sent when no session is open is kept, with buttons to start a new session with it or discard it. When the text was meant for a session that has ended (sent in its topic, or as a reply to one of its messages), there is also **↩ Resume <session>**: it reopens that conversation on the PC, under the account that ran it, and gives it your text. The next session of the project to start also offers it to you.
 
 ### Commands
 
@@ -80,7 +80,10 @@ Send text in a session's topic and it goes to that session. You can also reply t
 
 ## When messages arrive
 
-- **Finished** is sent only when it is worth a look: the turn took 60 s or more, it needed a card, or it was started from Telegram. Quick turns at the terminal stay quiet. A long reply shows its first ~3,500 characters; **Show more** sends the rest (for a day).
+- **Finished** is sent only when it is worth a look: the turn took 60 s or more, it needed a card, or it was started from Telegram. Quick turns at the terminal stay quiet.
+  - Claude's Markdown is turned into plain text that reads well on a phone: tables become lines, heading marks, bold and backticks go, code is indented.
+  - A long reply shows its start and its end (where the conclusion and any question are), about 3,500 characters in all. **Show more** sends the part in between (for a day).
+  - When the reply ends by offering a numbered choice ("Which approach? 1. … 2. …"), each option gets a button. A tap sends that option to the session, as if you had typed "2. Write-through to disk". The buttons work once; a plain list of what was done gets none.
 - **Still waiting** is a nudge when Claude Code reports a session idle at the prompt. At most one every 30 minutes per session, none while a card is open, and none while the session's background agents or shell commands are still running (it will wake up on its own when they finish).
 - **One topic per session.** It is created when the session's first turn ends (quietly, with no message), or earlier if a card or message comes first, and named after the conversation (its title, or the AI-generated one), and renamed as the title changes. When the session ends, the topic gets "⏹ Session ended" and is closed. It is deleted 24 h later. Resuming the conversation reopens its topic.
 

@@ -206,11 +206,34 @@ class HookTests(_AlwaysFinished):
             key, action = cards.decode_cb(
                 params["reply_markup"]["inline_keyboard"][0][0]["callback_data"])
             self.assertEqual(action, "m")
-            rest = st.get_record("refs", key)["text"]
-            self.assertEqual(params["text"].split("\n\n", 1)[1][:-1] + rest,
-                             cards.redact(body))
-            self.assertTrue(rest.endswith("END"))
-            self.assertNotIn("hunter2", rest)
+            rec = st.get_record("refs", key)
+            rest = rec["text"]
+            self.assertEqual(rec["type"], "finished")
+            self.assertEqual(rec["session_id"], p["session_id"])
+            shown = params["text"].split("\n\n", 1)[1]
+            head, after = shown.split(cards.MARK_OPEN, 1)
+            tail = after.split(cards.MARK_CLOSE, 1)[1]
+            self.assertEqual(head + rest + tail, cards.redact(body))
+            self.assertTrue(tail.endswith("END"))
+            self.assertIn("MIDDLE", rest)
+            self.assertNotIn("hunter2", params["text"] + rest)
+
+    def test_finished_with_a_choice_gets_option_buttons(self):
+        with temp_data_dir():
+            st = setup_project()
+            p = make_payload("SessionStart", source="startup")
+            run(p)
+            api = FakeApi(responses={"createForumTopic": [{"message_thread_id": 31}]})
+            run(make_payload("Stop", session_id=p["session_id"],
+                             last_assistant_message="Which one?\n\n1. **Alpha**\n2. Beta"), api)
+            params = [c[1] for c in api.calls if c[0] == "sendMessage"][0]
+            rows = params["reply_markup"]["inline_keyboard"]
+            parsed = [cards.decode_cb(r[0]["callback_data"]) for r in rows]
+            self.assertEqual([a for _, a in parsed], ["o1", "o2"])
+            self.assertEqual(rows[0][0]["text"], "1. Alpha")
+            rec = st.get_record("refs", parsed[0][0])
+            self.assertEqual(rec, {"type": "finished", "session_id": p["session_id"], "text": "",
+                                   "options": [["1", "Alpha"], ["2", "Beta"]]})
 
     def test_short_finished_has_no_button(self):
         with temp_data_dir():

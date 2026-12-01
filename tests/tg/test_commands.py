@@ -635,5 +635,94 @@ class OpenTabTests(unittest.TestCase):
         self.assertEqual(popen.call_args[1]["stdout"], subprocess.DEVNULL)
 
 
+class ResumeClosedTests(unittest.TestCase):
+    """Text for a session that has ended offers to resume that session with it."""
+    SID = "11111111-2222-3333-4444-555555555555"
+
+    def setUp(self):
+        self.enterContext(temp_data_dir())
+        self.project, self.cfg, self.st = setup()
+        self.acct = Path(tempfile.mkdtemp(prefix="ct-acct-"))
+        self.addCleanup(lambda: __import__("shutil").rmtree(self.acct, True))
+        self.cwd = tempfile.mkdtemp(prefix="ct-cwd-")
+        self.addCleanup(os.rmdir, self.cwd)
+        folder = self.acct / "projects" / "D--x-proj"
+        folder.mkdir(parents=True)
+        (folder / (self.SID + ".jsonl")).write_text(
+            json.dumps({"type": "user", "cwd": self.cwd, "message": {"content": "hi"}}) + "\n",
+            encoding="utf-8")
+        self.accts = _Accounts(self, self.acct)
+        self.api = FakeApi()
+
+    def route(self, update):
+        router.route(self.st, self.project, self.cfg, update, self.api)
+
+    def offer(self):
+        """(ref key, {action: button text}) of the last keyboard sent."""
+        rows = [p for p in sent(self.api) if p.get("reply_markup")][-1]["reply_markup"]["inline_keyboard"]
+        btns = {}
+        for r in rows:
+            key, action = commands.cards.decode_cb(r[0]["callback_data"])
+            btns[action] = r[0]["text"]
+        return key, btns
+
+    def test_text_in_an_ended_topic_offers_resume(self):
+        self.st.record_ended_topic(31, "Fix login", self.SID, 77)
+        self.route(msg(1, "carry on", thread=31))
+        key, btns = self.offer()
+        self.assertEqual(btns["r"], "↩ Resume Fix login")
+        self.assertEqual(self.st.get_record("refs", key)["resume_sid"], self.SID)
+
+    def test_reply_to_a_dead_sessions_message_offers_resume(self):
+        add_session(self.st, self.SID, alive=False, title="Old work")
+        self.st.put_record("msgmap", "555", {"session_id": self.SID})
+        self.route(msg(1, "more please", reply_to=555))
+        _, btns = self.offer()
+        self.assertEqual(btns["r"], "↩ Resume Old work")
+
+    def test_plain_text_with_no_session_has_no_resume(self):
+        self.route(msg(1, "hello"))
+        _, btns = self.offer()
+        self.assertNotIn("r", btns)
+
+    def test_tap_resumes_with_the_text(self):
+        self.st.record_ended_topic(31, "Fix login", self.SID, 77)
+        self.route(msg(1, "carry on", thread=31))
+        key, _ = self.offer()
+        self.api = FakeApi()
+        self.route(cb(2, key + ":r", thread=31))
+        [job] = jobs(self.st)
+        self.assertEqual((job["mode"], job["session_id"]), ("resume", self.SID))
+        self.assertEqual(job["config_dir"], str(self.acct))
+        self.assertEqual(job["project_dir"], self.cwd)
+        self.assertEqual(self.st.take_resume_text(self.SID), "carry on")
+        self.assertEqual(self.st.orphans(), [])
+        self.assertIsNone(self.st.get_record("refs", key))
+        edits = [p["text"] for m, p in self.api.calls if m == "editMessageText"]
+        self.assertTrue(edits and edits[0].endswith("→ ▶ Resuming 11111111 (b@x)…"), edits)
+        self.accts.tab.assert_called_once()
+
+    def test_tap_when_the_transcript_is_gone(self):
+        self.st.record_ended_topic(31, "Fix login", self.SID, 77)
+        self.route(msg(1, "carry on", thread=31))
+        key, _ = self.offer()
+        __import__("shutil").rmtree(self.acct / "projects")
+        self.api = FakeApi()
+        self.route(cb(2, key + ":r"))
+        self.assertEqual(answers(self.api), ["That conversation is no longer on this PC"])
+        self.assertEqual(jobs(self.st), [])
+        self.assertEqual(len(self.st.orphans()), 1)  # the other buttons still work
+
+    def test_tap_when_it_is_open_again(self):
+        self.st.record_ended_topic(31, "Fix login", self.SID, 77)
+        self.route(msg(1, "carry on", thread=31))
+        key, _ = self.offer()
+        add_session(self.st, self.SID, topic=31, title="Fix login")
+        self.api = FakeApi()
+        self.route(cb(2, key + ":r"))
+        self.assertEqual(jobs(self.st), [])
+        self.assertTrue(answers(self.api)[0].startswith("Already open"))
+
+
 if __name__ == "__main__":
     unittest.main()
