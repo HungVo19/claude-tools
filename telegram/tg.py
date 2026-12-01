@@ -189,8 +189,14 @@ def cmd_add(argv, api_factory, read_secret, wait_seconds, cwd, out):
     api = api_factory(token)
     try:
         me = api.call("getMe")
-    except TelegramError:
-        print("Telegram rejected the token. Check it in @BotFather and try again.", file=out)
+    except TelegramError as e:
+        if e.code in (401, 404):  # 404: Telegram's answer to a malformed token
+            print("Telegram rejected the token (%s: %s). Check it in @BotFather and try again."
+                  % (e.code, _msg(e)), file=out)
+        elif e.code is None:
+            print("Could not reach Telegram: %s" % _msg(e), file=out)
+        else:
+            print("Telegram error (%s: %s). Try again later." % (e.code, _msg(e)), file=out)
         return 1
     username = me.get("username") if isinstance(me, dict) else None
     try:

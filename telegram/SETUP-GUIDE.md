@@ -174,6 +174,7 @@ Never share your bot tokens, and don't let two PCs use the same bot. Telegram on
 |---|---|
 | `tg` is "not recognized" | Open a **new** terminal (the installer added it to your PATH). Still missing? Re-run `install.bat`. |
 | "Telegram rejected the token" | The token was copied wrong or revoked. Copy it again from @BotFather (`/mybots` → your bot → **API Token**) and re-run `tg add`. |
+| "Could not reach Telegram: …" | A network problem, not the token: check your connection, proxy or firewall for `api.telegram.org`, then re-run `tg add`. |
 | "No code received; nothing was saved." | The 5 minutes ran out, or the code went to the wrong bot. Run `tg add` again. |
 | "This bot is paired to another user" | You sent the code from a different Telegram account than the one you paired first. Use your original account. |
 | "Could not enable topics automatically…" | In @BotFather: `/mybots` → your bot → **Bot Settings** → turn on **Topics**. It still works without, using replies instead. |

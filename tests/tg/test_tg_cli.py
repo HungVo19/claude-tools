@@ -101,8 +101,20 @@ class AddTests(Base):
         api = FakeApi({"getMe": [TelegramError("nope", 401)]})
         rc = self.run_main(["add"], api)
         self.assertEqual(rc, 1)
-        self.assertIn("Telegram rejected the token", self.text())
+        self.assertIn("Telegram rejected the token (401: nope)", self.text())
         self.assertNotIn(TOKEN, self.text())
+
+    def test_getme_network_error_is_not_called_a_bad_token(self):
+        api = FakeApi({"getMe": [TelegramError("Request failed: proxy refused")]})
+        self.assertEqual(self.run_main(["add"], api), 1)
+        self.assertNotIn("rejected the token", self.text())
+        self.assertIn("Could not reach Telegram: Request failed: proxy refused", self.text())
+
+    def test_getme_other_api_error_shows_code(self):
+        api = FakeApi({"getMe": [TelegramError("Bad Gateway", 502)]})
+        self.assertEqual(self.run_main(["add"], api), 1)
+        self.assertNotIn("rejected the token", self.text())
+        self.assertIn("Telegram error (502: Bad Gateway)", self.text())
 
     def test_topics_failure_is_a_note_not_an_error(self):
         api = FakeApi({"getMe": [{"username": "b"}], "setMySettings": [TelegramError("bad", 400)],
