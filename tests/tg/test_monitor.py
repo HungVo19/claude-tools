@@ -6,7 +6,7 @@ import unittest
 from unittest import mock
 
 import monitor
-from bridge import config, paths, state
+from bridge import blog, config, paths, state
 from tests.tg.fakes import temp_data_dir
 
 SECRET = "0123456789abcdef"
@@ -474,7 +474,7 @@ class RunTests(unittest.TestCase):
             if pid == os.getpid():
                 raise OSError("snapshot failed")
             return [CLAUDE]
-        with temp_data_dir():  # the failure is logged to monitor.log
+        with temp_data_dir():  # the failure is logged to bridge.log
             self.assertEqual(monitor._ancestors(anc_fn, 777, lambda pid: 40 if pid == 777 else None),
                              [(777, 40), CLAUDE])
 
@@ -529,7 +529,7 @@ class RunTests(unittest.TestCase):
                                    side_effect=RuntimeError("boom " + token)):
                 h = Harness(cfg, ticks=3).run()
             self.assertEqual(h.out.getvalue(), "")
-            log = (d / "monitor.log").read_text(encoding="utf-8")
+            log = (d / "bridge.log").read_text(encoding="utf-8")
             self.assertIn("boom", log)
             self.assertNotIn("SECRETTOKEN", log)
             self.assertEqual(len(log.splitlines()), 3)  # one line per failed tick
@@ -551,9 +551,9 @@ class RunTests(unittest.TestCase):
 
     def test_log_is_size_capped(self):
         with temp_data_dir() as d:
-            (d / "monitor.log").write_text("x" * (monitor.LOG_CAP + 10), encoding="utf-8")
+            (d / "bridge.log").write_text("x" * (blog.LOG_CAP + 10), encoding="utf-8")
             monitor._log("fresh")
-            text = (d / "monitor.log").read_text(encoding="utf-8")
+            text = (d / "bridge.log").read_text(encoding="utf-8")
             self.assertLess(len(text), 1000)
             self.assertIn("fresh", text)
 

@@ -180,7 +180,7 @@ Never share your bot tokens, and don't let two PCs use the same bot. Telegram on
 | "Could not enable topics automatically…" | In @BotFather: `/mybots` → your bot → **Bot Settings** → turn on **Topics**. It still works without, using replies instead. |
 | No messages arrive | 1) Run `tg test` in the project folder. 2) Make sure a Claude session is running. 3) Restart Claude Code sessions after installing. |
 | "Another program is polling this bot" (409) | The same bot is in use somewhere else (another PC or program). Create a new bot for this project. |
-| Something else | Look at the log: `%USERPROFILE%\.claude-tools\telegram-data\monitor.log` (it never contains tokens). |
+| Something else | Look at the log: `%USERPROFILE%\.claude-tools\telegram-data\bridge.log` (it never contains tokens). |
 
 ---
 

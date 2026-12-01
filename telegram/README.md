@@ -147,7 +147,7 @@ Your data (projects, tokens, state) stays in `~/.claude-tools/telegram-data/` un
   - Run `/hooks` in Claude Code and check the telegram hooks are listed (they point at `~/.claude-tools/telegram/hook.py`).
 - **"Another program is polling this bot" (409).** Two programs use the same bot token: another PC running this bridge, a webhook, or a different bot framework. Use one bot per PC and project, or stop the other program.
 - **Re-pair.** Run `tg add` again in the project folder with the same token. Only the Telegram account you paired first can pair: the bridge listens to that one account for all projects.
-- **Replies don't reach Claude, or cards don't arrive.** Look at `~/.claude-tools/telegram-data/monitor.log`. It is capped at 256 KB and never contains tokens.
+- **Replies don't reach Claude, or cards don't arrive.** Look at `~/.claude-tools/telegram-data/bridge.log`. It is capped at 256 KB and never contains tokens.
 - **`tg test` says Claude Code is newer than the tested version.** The bridge relies on hook and plugin details that a Claude Code update can change. If something misbehaves after an update, check this file and the issues in the repo.
 - **`tg` not found.** Open a new terminal: the installer added `~/.claude-tools/bin` (Windows) or `~/.local/bin` to your PATH.
 

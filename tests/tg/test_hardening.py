@@ -16,7 +16,7 @@ import hook
 import launch
 import monitor
 import tg
-from bridge import accounts, commands, config, leader, lock, paths, state, telegram_api, transcripts
+from bridge import accounts, blog, commands, config, leader, lock, paths, state, telegram_api, transcripts
 from bridge.telegram_api import TelegramError
 from tests.tg.fakes import FakeApi, make_payload, temp_data_dir
 from tests.tg.test_topic_lifecycle import methods, run, setup_project, start, stop_from_telegram
@@ -432,8 +432,8 @@ class ScrubTests(unittest.TestCase):
     def test_bot_prefix_is_not_doubled(self):
         self.assertEqual(telegram_api.scrub("url /bot%s/getMe" % TOKEN, TOKEN), "url /bot***/getMe")
         self.assertEqual(telegram_api.scrub("bare %s" % TOKEN, TOKEN), "bare bot***")
-        with mock.patch.object(monitor, "_TOKENS", {TOKEN}):
-            self.assertEqual(monitor._scrub("GET /bot%s/x" % TOKEN), "GET /bot***/x")
+        with mock.patch.object(blog, "_TOKENS", {TOKEN}):
+            self.assertEqual(blog._scrub("GET /bot%s/x" % TOKEN), "GET /bot***/x")
 
     def test_no_unused_socket_import(self):
         self.assertFalse(hasattr(telegram_api, "socket"))

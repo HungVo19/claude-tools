@@ -5,7 +5,7 @@ workers compete for each bot's PollLock and route updates into files. For
 delivery it prints its own session's inbox texts, one line each.
 
 Everything printed to stdout reaches Claude as user input, so stdout carries
-delivery lines only. Diagnostics go to data_dir()/monitor.log, never to stdout
+delivery lines only. Diagnostics go to data_dir()/bridge.log, never to stdout
 or stderr. Exits quietly once its claude process is gone.
 """
 import os
@@ -13,7 +13,6 @@ import re
 import sys
 import threading
 import time
-import traceback
 
 if __name__ == "__main__":  # stderr may be shown to the user: silence it before anything else
     try:
@@ -29,9 +28,8 @@ if __name__ == "__main__":  # stderr may be shown to the user: silence it before
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 try:  # a broken or half-written install must still exit 0 silently
-    from bridge import config, paths, proc, state
+    from bridge import blog, config, paths, proc, state
     from bridge.leader import BotWorker
-    from bridge.telegram_api import scrub
     _OK = True
 except BaseException:
     _OK = False
@@ -41,7 +39,6 @@ RELOAD_EVERY = 60
 RESOLVE_EVERY = 5
 RESTART_EVERY = 30
 DEAD_AFTER = 2  # failed liveness checks in a row before exiting
-LOG_CAP = 256 * 1024
 _SECRET_RE = re.compile(r"[0-9a-fA-F]{16}")
 _CTRL_RE = re.compile(r"[\x00-\x08\x0a-\x1f\x7f-\x9f]")  # keeps tab (\x09)
 
@@ -53,43 +50,12 @@ _ANCESTORS = None  # our parent chain never changes
 SHELL_PID_ENV = "CT_MONITOR_SHELL_PID"
 
 
-_TOKENS = set()  # configured bot tokens, scrubbed from every log line
-
-
-def _scrub(text):
-    text = str(text)
-    for tok in _TOKENS:
-        if tok:
-            text = scrub(text, tok)
-    return scrub(text, None)
-
-
 def _log(what):
-    try:
-        p = paths.data_dir() / "monitor.log"
-        p.parent.mkdir(parents=True, exist_ok=True)
-        mode = "a"
-        try:
-            if p.stat().st_size > LOG_CAP:
-                mode = "w"
-        except OSError:
-            pass
-        with open(p, mode, encoding="utf-8", errors="replace") as f:
-            line = _scrub(what)[:2000].replace("\r", " ").replace("\n", " | ")
-            f.write("%s pid=%d %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), os.getpid(), line))
-    except Exception:
-        pass
+    blog.log(what)
 
 
 def _log_exc(where):
-    """One line: where, the exception, and the innermost frame."""
-    try:
-        e = sys.exc_info()[1]
-        tb = traceback.extract_tb(e.__traceback__) if e is not None else []
-        at = " (%s:%d)" % (os.path.basename(tb[-1].filename), tb[-1].lineno) if tb else ""
-        _log("%s: %s: %s%s" % (where, type(e).__name__, e, at))
-    except Exception:
-        pass
+    blog.log_exc(where)
 
 
 def valid_secret(secret):
@@ -158,7 +124,7 @@ def _load(cfg_loader):
     for p in projects.values():
         tok = getattr(p, "bot_token", None)
         if isinstance(tok, str):
-            _TOKENS.add(tok)
+            blog.set_tokens([tok])
     return new
 
 

@@ -6,7 +6,7 @@ The bridge between Claude Code sessions and a per-project Telegram bot. `hook.py
 
 - **Waiter hooks.** The `PermissionRequest` hook (`bridge/waiter.py`) is the one exception to the 15 s hook limit. It must set an explicit `timeout`, enforce a shorter internal deadline (`MAIN_DEADLINE`, `SUBAGENT_DEADLINE`), emit no decision on any error, never set `onFailure: "block"`, and still exit 0.
 - **Fail open.** When in doubt, print nothing so Claude Code's local dialog stays in charge. `decisions.py` returns `None` for anything unexpected and never guesses an allow. The waiter emits a decision only after it has closed the card itself, so a terminal answer wins any tie.
-- **Monitor.** No busy loops (`MIN_LOOP`), socket timeouts everywhere, nothing on stdout except delivery lines (stdout reaches Claude as user input), never print exceptions, exit when the parent `claude` process is gone. Diagnostics go to `data_dir()/monitor.log`.
+- **Monitor.** No busy loops (`MIN_LOOP`), socket timeouts everywhere, nothing on stdout except delivery lines (stdout reaches Claude as user input), never print exceptions, exit when the parent `claude` process is gone. Diagnostics go to `data_dir()/bridge.log`.
 - **Hook stdout** carries only the `SessionStart` JSON and a `PermissionRequest` decision. `hook.py` imports `bridge` inside a `try` so a half-written install still exits 0 silently; new imports go inside that block.
 - **Bot tokens** are never on a command line, in output, in logs or in a `repr`. Route every Telegram call through `telegram_api.Api`, which scrubs errors; `Project.bot_token` is `repr=False`.
 - **Card text** is plain (no `parse_mode`), capped at 4096 UTF-16 units, and passed through `cards.redact` after cutting to `REDACT_INPUT_MAX` with `cards.bound`.
