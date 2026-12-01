@@ -1,4 +1,5 @@
 import os
+import threading
 import time
 import unittest
 from unittest import mock
@@ -310,6 +311,35 @@ class SenderTests(unittest.TestCase):
                                          still_leader=lambda: False), 0)
         self.assertEqual(api.calls, [])
         self.assertEqual(len(outbox.pending(st)), 1)
+
+
+class SenderThreadTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = self.enterContext(temp_data_dir())
+        self.st, self.project = setup_project()
+        self.enterContext(mock.patch.object(blog, "log", lambda line: None))
+
+    def test_sender_stops_when_leadership_lost(self):
+        st = self.st
+        add_session(st, "s1", topic=31)
+        outbox.put(st, "nudge", "s1", text="a", topic_id=31)
+
+        class LostLock:
+            held = True
+            checks = 0
+
+            def still_leader(self):
+                self.checks += 1
+                return self.checks <= 1
+        lk, api = LostLock(), FakeApi()
+        waits = []
+        s = sender.Sender(st, lambda: self.project, lambda tok: api, lk, threading.Event(),
+                          wait=waits.append)
+        s.run()  # returns once leadership is gone
+        self.assertEqual(api.calls, [])
+        self.assertEqual(len(outbox.pending(st)), 1)
+        self.assertGreaterEqual(lk.checks, 2)
+        self.assertEqual(sender.SEND_TICK, 0.5)
 
 
 if __name__ == "__main__":

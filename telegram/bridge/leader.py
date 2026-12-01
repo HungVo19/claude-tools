@@ -8,7 +8,7 @@ import secrets
 import threading
 import time
 
-from . import cards, config, proc, router, state, waiter
+from . import cards, config, outbox, proc, router, sender, state, waiter
 from .fsutil import read_json
 from .lock import PollLock
 from .telegram_api import Api, TelegramError, bot_id
@@ -161,6 +161,7 @@ ENDED_TEXT = "⏹ Session ended."
 TOPICS_PER_SWEEP = 5  # network calls per sweep stay few, even after many sessions ended
 RETRY_AFTER = 60
 CLOSE_GIVE_UP = 86400
+CLOSE_DEFER = 600  # an ended topic waits at most this long for its outbox items
 DELETE_GIVE_UP = 7 * 86400
 
 
@@ -221,6 +222,10 @@ def _close_ended_topics(st, api, chat_id, now):
             if now - (_num(rec.get("ended")) or now) >= CLOSE_GIVE_UP:
                 st.drop_ended_topic(topic)  # (a registration also drops it: reclaim_topic)
             continue
+        ended = _num(rec.get("ended"))
+        if (ended is not None and now - ended < CLOSE_DEFER
+                and outbox.has_for_session(st, rec.get("session_id"))):
+            continue  # its last messages are still on their way: close after them
         rec["_chat"] = rec.get("chat_id") if router._int(rec.get("chat_id")) is not None             else chat_id
         if rec["_chat"] is not None and (_num(rec.get("retry_at")) or 0) <= now:
             ready.append(rec)
@@ -315,6 +320,27 @@ class BotWorker(threading.Thread):
         self.watchdog_fired = threading.Event()
         self._done = threading.Event()
         self._quiet_until = 0.0
+        self._sender = None
+        self._project = project  # the current Project, for the sender
+
+    def _start_sender(self):
+        """A Sender runs while we hold the lock: start one when none is alive.
+        A stopped one still finishing its item is left to end first (two
+        senders must never work the outbox at once); the next tick retries."""
+        if self._sender is not None and self._sender.is_alive():
+            return
+        self._sender = sender.Sender(self.st, lambda: self._project, self.api_factory,
+                                     self.lk, threading.Event())
+        self._sender.start()
+
+    def _stop_sender(self):
+        s = self._sender
+        if s is not None:
+            s.stop.set()
+
+    def _release(self):
+        self._stop_sender()
+        self.lk.release()
 
     def run(self):
         dog = threading.Thread(target=self._watch, daemon=True, name="tg-watchdog")
@@ -325,7 +351,7 @@ class BotWorker(threading.Thread):
             pass
         finally:
             self._done.set()
-            self.lk.release()
+            self._release()
 
     def _watch(self):
         step = max(0.01, min(5.0, self.watchdog / 4.0))
@@ -336,7 +362,7 @@ class BotWorker(threading.Thread):
                 info = read_json(self.lk.dir / "leader.json", {})
                 last = info.get("last_poll") if isinstance(info, dict) else None
                 if isinstance(last, (int, float)) and time.time() - last > self.watchdog:
-                    self.lk.release()
+                    self._release()
                     self.watchdog_fired.set()
             except Exception:
                 pass
@@ -385,12 +411,14 @@ class BotWorker(threading.Thread):
                     if api is None or got[1].bot_token != project.bot_token:
                         api = self.api_factory(got[1].bot_token)
                     cfg, project = got
+                    self._project = project
             if cfg is None or not config_ok(cfg, project):
                 self._pause(1)  # no good config yet: don't poll, retry the load next tick
                 continue
             if not self.lk.held and not self.lk.try_acquire():
                 self._wait(ACQUIRE_EVERY)
                 continue
+            self._start_sender()
             t0 = self._clock()
             try:
                 poll_once(project, cfg, api, self.lk, self.st)
@@ -407,4 +435,5 @@ class BotWorker(threading.Thread):
                 if self._clock() - t0 < MIN_LOOP:
                     self._wait(MIN_LOOP)
             if self.lk.held and not self.lk.still_leader():
-                self.lk.release()  # lost leadership: go back to acquiring
+                self._release()  # lost leadership: go back to acquiring
+        self._stop_sender()

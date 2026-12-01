@@ -1,10 +1,12 @@
 """The leader's sender: drains the project outbox into Telegram (outbox spec,
 "The sender", "Retry and drop rules", "Items for a session that ended or was
-cleared"). `run_once` is one pass; the thread around it lives in the monitor.
+cleared"). `run_once` is one pass; `Sender` is the thread the leader's
+BotWorker runs around it while it holds the bot's PollLock.
 
 Items of one session go out in name order: an item that waits or is retried
 holds back that session's later items for the rest of the pass, and only those.
 """
+import threading
 import time
 
 from . import blog, outbox, topics
@@ -13,6 +15,7 @@ from .waiter import _outcome_text
 
 UNREADABLE_AFTER = 86400.0  # an unreadable item file is removed after this
 MIGRATION_HOPS = 5          # /clear chains followed by resolve_session
+SEND_TICK = 0.5            # idle wait between passes (no busy loop)
 ERROR_MAX = 300             # characters of an error description kept in the log
 _THREAD_ERRORS = topics._TOPIC_GONE + ("topic_closed",)
 
@@ -230,3 +233,45 @@ def run_once(st, project, api, now, still_leader=lambda: True):
             done += 1
         _log(st, name, item, outcome, ms, attempt, error)
     return done
+
+
+class Sender(threading.Thread):
+    """Runs `run_once` while `lk` is held and still leads and `stop` is unset;
+    waits SEND_TICK after a pass that finished nothing. `project_fn()` returns
+    the worker's current Project (a re-paired bot is picked up); the Api is our
+    own, rebuilt when the token changes. Never raises."""
+
+    def __init__(self, st, project_fn, api_factory, lk, stop, clock=time.time, wait=None):
+        super().__init__(daemon=True, name="tg-sender")
+        self.st, self.project_fn, self.api_factory = st, project_fn, api_factory
+        self.lk, self.stop, self._clock = lk, stop, clock
+        self._wait = wait or stop.wait
+        self._api, self._token = None, None
+
+    def _leading(self):
+        return self.lk.held and self.lk.still_leader() and not self.stop.is_set()
+
+    def _api_for(self, project):
+        token = getattr(project, "bot_token", None)
+        if not isinstance(token, str) or not token:
+            return None
+        if self._api is None or token != self._token:
+            self._api, self._token = self.api_factory(token), token
+        return self._api
+
+    def run(self):
+        try:
+            while self._leading():
+                done = 0
+                try:
+                    project = self.project_fn()
+                    api = self._api_for(project)
+                    if api is not None:
+                        done = run_once(self.st, project, api, self._clock(),
+                                        still_leader=self._leading)
+                except Exception:
+                    blog.log_exc("sender")
+                if not done:
+                    self._wait(SEND_TICK)
+        except Exception:
+            blog.log_exc("sender")

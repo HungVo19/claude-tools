@@ -3,7 +3,7 @@ import time
 import unittest
 from unittest import mock
 
-from bridge import config, fsutil, leader, lock, router
+from bridge import config, fsutil, leader, lock, outbox, router
 from bridge.telegram_api import TelegramError
 from tests.tg.fakes import FakeApi, temp_data_dir
 from tests.tg.test_router import (DEAD, ME, add_card, add_session, cb, held, inbox, msg, setup,
@@ -212,6 +212,31 @@ class BotWorkerTests(unittest.TestCase):
             self.assertFalse(w.is_alive())
             self.assertEqual([x for x in waits if x >= 1][:2], [60, 7])
 
+    def test_worker_starts_sender_after_acquiring(self):
+        with temp_data_dir():
+            project, cfg, st = setup()
+            outbox.put(st, "nudge", "gone-session", text="queued text")
+            api = FakeApi()
+            stop = threading.Event()
+            w = leader.BotWorker(project, lambda: cfg, stop, api_factory=lambda t: api,
+                                 watchdog=5)
+            w.start()
+            try:
+                self.assertTrue(self.wait_until(
+                    lambda: any(m == "sendMessage" and p.get("text") == "queued text"
+                                for m, p in list(api.calls)), limit=5.0))
+                self.assertTrue(w.lk.held)
+                self.assertEqual(outbox.pending(st), [])
+            finally:
+                stop.set()
+                w.join(3)
+            self.assertFalse(w.is_alive())
+            snd = w._sender
+            self.assertIsNotNone(snd)
+            snd.join(3)
+            self.assertFalse(snd.is_alive())
+            self.assertTrue(snd.stop.is_set())
+
     def run_worker(self, project, loader, api, ticks=40, until=None):
         """Runs a worker with a fake clock (every tick is a config reload) and a
         fake wait; stops after `ticks` waits or once until() holds."""
@@ -345,6 +370,27 @@ class BotWorkerTests(unittest.TestCase):
                     gate.set()
                     w.join(3)
             self.assertFalse(w.is_alive())
+
+
+class EndedTopicDeferTests(unittest.TestCase):
+    def test_ended_topic_close_waits_for_outbox(self):
+        with temp_data_dir():
+            project, cfg, st = setup()
+            now = time.time()
+            self.assertEqual(leader.CLOSE_DEFER, 600)
+            st.record_ended_topic(31, "Fix login", "s1", project.chat_id, now=now - 60)
+            outbox.put(st, "finished", "s1", text="done", topic_id=31)
+            api = FakeApi()
+            leader.sweep(st, api, now=now, project=project)
+            self.assertEqual([m for m, _ in api.calls if m == "closeForumTopic"], [])
+            self.assertEqual([r["topic_id"] for r in st.ended_topics()], [31])
+
+            st.drop_ended_topic(31)
+            st.record_ended_topic(31, "Fix login", "s1", project.chat_id, now=now - 601)
+            leader.sweep(st, api, now=now, project=project)
+            self.assertEqual([m for m, _ in api.calls if m == "closeForumTopic"],
+                             ["closeForumTopic"])
+            self.assertEqual(st.ended_topics(), [])
 
 
 class OrphanOfferTests(unittest.TestCase):

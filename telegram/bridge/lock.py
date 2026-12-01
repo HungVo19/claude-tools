@@ -14,6 +14,7 @@ if _WIN:
 else:
     import fcntl
 
+SENDER_VERSION = 1  # leader.json "version": this leader drains the outbox
 
 class PollLock:
     def __init__(self, state_dir):
@@ -77,6 +78,7 @@ class PollLock:
         atomic_write_json(self._leader_path, {
             "pid": pid, "start": proc.start_time(pid),
             "generation": self._gen, "last_poll": time.time(),
+            "version": SENDER_VERSION,
         })
 
     def heartbeat(self):

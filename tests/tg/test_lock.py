@@ -52,6 +52,14 @@ class PollLockTests(unittest.TestCase):
         self.assertIn("start", leader)
         self.assertIn("last_poll", leader)
 
+    def test_leader_json_has_version(self):
+        a = lock.PollLock(self.state)
+        self.addCleanup(a.release)
+        self.assertTrue(a.try_acquire())
+        leader = json.loads((self.state / "leader.json").read_text())
+        self.assertEqual(leader["version"], lock.SENDER_VERSION)
+        self.assertEqual(lock.SENDER_VERSION, 1)
+
     def test_heartbeat_updates_last_poll(self):
         a = lock.PollLock(self.state)
         self.addCleanup(a.release)
