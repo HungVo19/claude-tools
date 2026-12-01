@@ -1,4 +1,6 @@
 import io
+import json
+import os
 import tempfile
 import threading
 import time
@@ -6,7 +8,7 @@ import unittest
 from unittest import mock
 
 import tg
-from bridge import config, lock, paths, state
+from bridge import config, lock, outbox, paths, proc, state
 from bridge.telegram_api import TelegramError
 from tests.tg.fakes import FakeApi, temp_data_dir
 
@@ -299,6 +301,82 @@ class OtherCommands(Base):
     def test_usage(self):
         self.assertEqual(self.run_main([]), 2)
         self.assertEqual(self.run_main(["bogus"]), 2)
+
+class StatusCommand(Base):
+    def setUp(self):
+        super().setUp()
+        config.save(config.Config(42, {self.root: config.Project(self.root, "proj", TOKEN, 1)}))
+        self.st = state.state_for(config.load().projects[self.root])
+
+    def leader(self, **over):
+        d = {"pid": os.getpid(), "start": proc.start_time(os.getpid()),
+             "generation": 1, "last_poll": time.time(), "version": 1}
+        d.update(over)
+        d = {k: v for k, v in d.items() if v is not None}
+        self.st.dir.mkdir(parents=True, exist_ok=True)
+        (self.st.dir / "leader.json").write_text(json.dumps(d), encoding="utf-8")
+
+    def status(self, now=None):
+        out = io.StringIO()
+        self.assertEqual(tg.cmd_status(out, now), 0)
+        return out.getvalue()
+
+    def test_status_no_leader(self):
+        text = self.status()
+        self.assertIn("proj: leader none", text)
+        self.assertIn("outbox 0 waiting", text)
+        self.assertIn("last send: none", text)
+        self.assertNotIn(TOKEN, text)
+
+    @unittest.skipUnless(proc.start_time(os.getpid()) is not None, "needs process info (Windows)")
+    def test_status_old_leader_with_waiting_items(self):
+        self.leader(version=None)
+        outbox.put(self.st, "finished", "s1", text="x")
+        text = self.status()
+        self.assertIn("old code: restart that session", text)
+        self.assertIn("outbox 1 waiting", text)
+
+    @unittest.skipUnless(proc.start_time(os.getpid()) is not None, "needs process info (Windows)")
+    def test_status_old_leader_without_items_is_alive(self):
+        self.leader(version=None)
+        text = self.status()
+        self.assertIn("leader alive", text)
+        self.assertNotIn("old code", text)
+
+    @unittest.skipUnless(proc.start_time(os.getpid()) is not None, "needs process info (Windows)")
+    def test_status_alive_with_oldest_age(self):
+        self.leader(last_poll=time.time() + 600)
+        outbox.put(self.st, "finished", "s1", text="x")
+        text = self.status(now=time.time() + 600)
+        self.assertIn("leader alive", text)
+        self.assertIn("outbox 1 waiting, oldest 10 min", text)
+
+    @unittest.skipUnless(proc.start_time(os.getpid()) is not None, "needs process info (Windows)")
+    def test_status_stale_poll_is_none(self):
+        self.leader(last_poll=time.time() - 500)
+        self.assertIn("leader none", self.status())
+
+    def test_status_last_send_from_log(self):
+        log = paths.data_dir() / "bridge.log"
+        pid = self.st.dir.name
+        log.write_text(
+            "2026-12-01 10:00:00 pid=7 send %s a.json finished abcd1234 ok 5ms attempt=1\n"
+            "2026-12-01 10:00:01 pid=7 send other-id b.json finished abcd1234 ok 5ms attempt=1\n"
+            "2026-12-01 10:00:02 pid=7 send %s c.json nudge abcd1234 retry 9ms attempt=2 boom\n"
+            "2026-12-01 10:00:03 pid=7 something else\n" % (pid, pid), encoding="utf-8")
+        text = self.status()
+        self.assertIn("last send: send %s c.json nudge abcd1234 retry 9ms attempt=2 boom" % pid, text)
+        self.assertNotIn("a.json", text)
+
+    def test_status_dispatch_and_usage(self):
+        self.assertEqual(self.run_main(["status"]), 0)
+        self.assertIn("proj:", self.text())
+        self.assertEqual(self.run_main(["status", "x"]), 2)
+        self.assertIn("status", tg.USAGE)
+
+    def test_status_no_projects(self):
+        config.save(config.Config(42, {}))
+        self.assertIn("No projects linked yet", self.status())
 
 
 if __name__ == "__main__":

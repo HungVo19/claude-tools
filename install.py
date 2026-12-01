@@ -15,6 +15,7 @@ dirs under ~/.claude-swap-backup/sessions/. Each changed settings.json gets a
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -629,8 +630,23 @@ def replace_tree(src: Path, dst: Path, keep: tuple = ()) -> None:
             pass
 
 
+def _tree_digest(root: Path) -> "dict | None":
+    """Relative path -> content hash of every file under root; None when root is missing."""
+    if not root.is_dir():
+        return None
+    out = {}
+    for p in sorted(root.rglob("*")):
+        try:
+            if p.is_file():
+                out[p.relative_to(root).as_posix()] = hashlib.sha256(p.read_bytes()).hexdigest()
+        except OSError:
+            pass
+    return out
+
+
 def install_telegram(add_path: bool) -> None:
     code = DEST / "telegram"
+    before = _tree_digest(code)
     try:
         old_launcher = (code / LAUNCHER).read_text(encoding="utf-8")
     except (OSError, ValueError):
@@ -638,6 +654,8 @@ def install_telegram(add_path: bool) -> None:
     replace_tree(REPO / "telegram", code, keep=(LAUNCHER,))  # user data lives in telegram-data
     write_monitor_launcher(code, old_launcher)
     fill_monitor_template(code)
+    if before and "tg.py" in before and before != _tree_digest(code):  # was installed (not an uninstall stub)
+        print("  ! telegram: restart open Claude Code sessions; until then replies wait in the outbox")
     ensure_data_dir()
     if not WINDOWS:
         (code / "tg.py").chmod((code / "tg.py").stat().st_mode | stat.S_IXUSR)

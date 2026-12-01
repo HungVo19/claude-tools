@@ -1,4 +1,4 @@
-"""tg: link a project folder to a Telegram bot (add, list, remove, test).
+"""tg: link a project folder to a Telegram bot (add, list, remove, test, status).
 
 Run it inside the project folder. The bot token is asked for at a prompt and is
 never taken from argv or printed.
@@ -14,7 +14,7 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from bridge import config, lock, paths, state  # noqa: E402
+from bridge import blog, config, fsutil, lock, outbox, paths, proc, state  # noqa: E402
 from bridge.telegram_api import Api, TelegramError, bot_id  # noqa: E402
 
 USAGE = """usage: tg <command>
@@ -23,6 +23,7 @@ USAGE = """usage: tg <command>
   list     show linked projects
   remove   unlink this project
   test     send a test message to this project's chat
+  status   show, per project, the leader monitor, the outbox and the last send
 """
 
 TESTED_VERSION = "2.1.332"  # the newest Claude Code version this bridge was tested with
@@ -267,6 +268,67 @@ def cmd_list(out):
     return 0
 
 
+LEADER_FRESH = 90   # seconds: a leader that polled more recently than this is alive
+LOG_TAIL = 64 * 1024
+
+
+def _last_send(project_id):
+    """The last `send <project id> ...` line of bridge.log (tail only), or None.
+    Printed after the timestamp and pid prefix; message text is never in it."""
+    try:
+        with open(paths.data_dir() / blog.LOG_NAME, "rb") as f:
+            f.seek(0, 2)
+            size = f.tell()
+            f.seek(max(0, size - LOG_TAIL))
+            tail = f.read().decode("utf-8", "replace")
+    except OSError:
+        return None
+    marker = "send %s " % project_id
+    for line in reversed(tail.splitlines()):
+        m = re.match(r"^\S+ \S+ pid=\d+ (.*)$", line)
+        body = m.group(1) if m else line
+        if body.startswith(marker):
+            return body.strip()
+    return None
+
+
+def _leader_state(st, now, waiting):
+    d = fsutil.read_json(st.dir / "leader.json", None)
+    if not isinstance(d, dict):
+        return "none"
+    try:
+        alive = proc.is_alive(d.get("pid"), d.get("start"))             and now - float(d.get("last_poll")) <= LEADER_FRESH
+    except (TypeError, ValueError):
+        alive = False
+    if not alive:
+        return "none"
+    if "version" not in d and waiting:
+        return "old code: restart that session"
+    return "alive"
+
+
+def cmd_status(out, now=None):
+    now = time.time() if now is None else now
+    cfg = config.load()
+    if not cfg.projects:
+        print("No projects linked yet. Run 'tg add' inside a project folder.", file=out)
+        return 0
+    for p in cfg.projects.values():
+        try:
+            st = state.state_for(p)
+            count, oldest = outbox.stats(st)
+            leader = _leader_state(st, now, count)
+            box = "outbox %d waiting" % count
+            if count and oldest is not None:
+                box += ", oldest %d min" % max(0, int((now - oldest) // 60))
+            last = _last_send(st.dir.name) or "none"
+        except Exception:
+            print("%s: status unavailable" % p.name, file=out)
+            continue
+        print("%s: leader %s, %s, last send: %s" % (p.name, leader, box, last), file=out)
+    return 0
+
+
 def cmd_remove(api_factory, cwd, out):
     p = config.find_project(cwd)
     if p is None:
@@ -361,11 +423,13 @@ def _run(argv, api_factory, read_secret, wait_seconds, cwd, out):
     cmd, rest = argv[0], argv[1:]
     if cmd == "add":
         return cmd_add(rest, api_factory, read_secret, wait_seconds, cwd, out)
-    if rest and cmd in ("list", "remove", "test"):
+    if rest and cmd in ("list", "remove", "test", "status"):
         print(USAGE.rstrip(), file=out)
         return 2
     if cmd == "list":
         return cmd_list(out)
+    if cmd == "status":
+        return cmd_status(out)
     if cmd == "remove":
         return cmd_remove(api_factory, cwd, out)
     if cmd == "test":

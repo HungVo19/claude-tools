@@ -37,6 +37,19 @@ class InstallTest(_StubCheck, unittest.TestCase):
     def hooks(self):
         return json.loads(self.settings.read_text(encoding="utf-8")).get("hooks", {})
 
+    RESTART_NOTE = "! telegram: restart open Claude Code sessions; until then replies wait in the outbox"
+
+    def test_install_prints_restart_note_on_upgrade(self):
+        r1 = run_install(self.home, "telegram")
+        self.assertNotIn(self.RESTART_NOTE, r1.stdout)  # first install: nothing to restart
+        r2 = run_install(self.home, "telegram")
+        self.assertNotIn(self.RESTART_NOTE, r2.stdout)  # nothing changed
+        hook = self.home / ".claude-tools" / "telegram" / "hook.py"
+        hook.write_text(hook.read_text(encoding="utf-8") + " # old", encoding="utf-8")
+        r3 = run_install(self.home, "telegram")
+        self.assertEqual(r3.returncode, 0, r3.stderr)
+        self.assertIn(self.RESTART_NOTE, r3.stdout)
+
     def test_install_twice_reports_no_change(self):
         r1 = run_install(self.home, "telegram")
         self.assertEqual(r1.returncode, 0, r1.stderr)

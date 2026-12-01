@@ -36,7 +36,7 @@ New to this? [SETUP-GUIDE.md](SETUP-GUIDE.md) walks through it step by step, for
    python install.py telegram
    ```
 
-   On Windows, **Git Bash is required**: Claude Code runs the bridge's monitor through it. Restart any open Claude Code sessions afterwards.
+   On Windows, **Git Bash is required**: Claude Code runs the bridge's monitor through it. Restart any open Claude Code sessions afterwards: when you upgrade, open sessions keep the old code, and replies wait in the outbox until a restarted session takes over.
 3. **Link a project.** In a terminal, go to the project folder and run:
 
    ```sh
@@ -46,7 +46,7 @@ New to this? [SETUP-GUIDE.md](SETUP-GUIDE.md) walks through it step by step, for
    Paste the token at the prompt. It isn't shown, and it is never taken from the command line.
 4. **Pair.** `tg add` prints a 6-digit code. Send it to your bot in Telegram (open the bot, press Start, send the code). You get "✅ Paired", and the project is linked. The first Telegram account you pair becomes the only one the bridge listens to.
 
-Other `tg` commands, run inside the project folder: `tg list` (linked projects), `tg test` (sends a test message), `tg remove` (unlinks the project).
+Other `tg` commands, run inside the project folder: `tg list` (linked projects), `tg test` (sends a test message), `tg remove` (unlinks the project). `tg status` shows, for every linked project, whether a session is leading the bot, how many messages wait in the outbox, and the last send from `bridge.log`.
 
 ## Daily use
 
@@ -106,7 +106,9 @@ Send text in a session's topic and it goes to that session. You can also reply t
 ## Limits
 
 - **The bot only listens while a Claude session is running on the PC.** The polling runs inside Claude Code sessions (any project's session will do). With no session open, buttons and messages wait on Telegram's side, for up to 24 h, and are handled when one starts. `/new` therefore needs at least one session running somewhere on the PC.
-- **`claude -p` and `--bg` sessions are not covered.** They have no terminal to show cards in and no monitor.
+- **With no Claude Code session open for a bot, nothing is sent until one opens.** Replies and cards wait in the outbox (up to 24 h) and go out when a session's monitor starts leading.
+- **`--bg` sessions are not covered.** They have no terminal to show cards in and no monitor.
+- **Headless `claude -p` runs may not start the monitor; they reach Telegram only while an interactive session for the same bot is open.**
 - **Trust and login dialogs are terminal-only.** "Do you trust this folder?" and sign-in prompts don't go through hooks, so they can't be answered from the phone. A session started with `/new` in a folder Claude Code hasn't trusted yet waits at that dialog.
 - **A `.cmd`-installed claude** (the npm install on Windows) can't safely take a prompt on its command line, so `/new` saves the prompt to a file and it arrives through the session's inbox once the session has started. The new tab says where it is saved.
 - **A card may land in General.** If the bot can't reopen a session's closed topic (no rights, or Telegram is throttling it), that message goes to General instead. A card sent while Telegram is briefly throttling the bot (HTTP 429) can also land there.
@@ -147,7 +149,7 @@ Your data (projects, tokens, state) stays in `~/.claude-tools/telegram-data/` un
   - Run `/hooks` in Claude Code and check the telegram hooks are listed (they point at `~/.claude-tools/telegram/hook.py`).
 - **"Another program is polling this bot" (409).** Two programs use the same bot token: another PC running this bridge, a webhook, or a different bot framework. Use one bot per PC and project, or stop the other program.
 - **Re-pair.** Run `tg add` again in the project folder with the same token. Only the Telegram account you paired first can pair: the bridge listens to that one account for all projects.
-- **Replies don't reach Claude, or cards don't arrive.** Look at `~/.claude-tools/telegram-data/bridge.log`. It is capped at 256 KB and never contains tokens.
+- **Replies don't reach Claude, or cards don't arrive.** Run `tg status`: it shows whether a session is leading the bot and how many messages wait. Then look at `~/.claude-tools/telegram-data/bridge.log`. It is capped at 256 KB and never contains tokens. If `tg status` says "old code: restart that session", restart the open Claude Code sessions.
 - **`tg test` says Claude Code is newer than the tested version.** The bridge relies on hook and plugin details that a Claude Code update can change. If something misbehaves after an update, check this file and the issues in the repo.
 - **`tg` not found.** Open a new terminal: the installer added `~/.claude-tools/bin` (Windows) or `~/.local/bin` to your PATH.
 

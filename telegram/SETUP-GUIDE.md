@@ -43,8 +43,8 @@ Whoever controls your Telegram account can approve actions on your PC through th
    ```
 
 3. When the menu asks which tools to install, make sure **telegram** is selected.
-4. **Close and reopen** any open terminals and Claude Code sessions, so they pick up the changes.
-5. Check it worked: open a new terminal and type `tg`. You should see a short list of commands (`add`, `list`, `remove`, `test`).
+4. **Close and reopen** any open terminals and Claude Code sessions, so they pick up the changes. This matters most when you are upgrading: sessions that stay open keep the old code, and replies wait until you restart them.
+5. Check it worked: open a new terminal and type `tg`. You should see a short list of commands (`add`, `list`, `remove`, `test`, `status`).
 
 ---
 
@@ -149,7 +149,7 @@ Tapping a button is exactly like answering in the terminal. If you answer at the
 
 ## Part 5: Good to know
 
-- **The bot only works while Claude Code is running on your PC.** At least one Claude session (any project) must be open. Messages you send while nothing is running are handled when a session starts (up to 24 hours later).
+- **The bot only works while Claude Code is running on your PC.** At least one Claude session (any project) must be open. Messages you send while nothing is running are handled when a session starts (up to 24 hours later), and with no session open for a bot, nothing is sent from the PC until one opens.
 - **Only your Telegram account can use the bots.** The first account you pair becomes the only one the bridge listens to, for all projects on that PC. Messages from anyone else are ignored.
 - **"Always allow" is permanent.** It adds a rule to Claude Code's settings, just like choosing it at the terminal. To undo it, run `/permissions` in Claude Code.
 - **Bot chats aren't end-to-end encrypted.** Secrets like passwords and keys are hidden (`***`) in cards, but don't count on it for very sensitive work.
@@ -178,9 +178,9 @@ Never share your bot tokens, and don't let two PCs use the same bot. Telegram on
 | "No code received; nothing was saved." | The 5 minutes ran out, or the code went to the wrong bot. Run `tg add` again. |
 | "This bot is paired to another user" | You sent the code from a different Telegram account than the one you paired first. Use your original account. |
 | "Could not enable topics automatically…" | In @BotFather: `/mybots` → your bot → **Bot Settings** → turn on **Topics**. It still works without, using replies instead. |
-| No messages arrive | 1) Run `tg test` in the project folder. 2) Make sure a Claude session is running. 3) Restart Claude Code sessions after installing. |
+| No messages arrive | 1) Run `tg test` in the project folder. 2) Run `tg status`: it shows whether a session is leading the bot and how many messages wait. 3) Make sure a Claude session is running. 4) Restart Claude Code sessions after installing. |
 | "Another program is polling this bot" (409) | The same bot is in use somewhere else (another PC or program). Create a new bot for this project. |
-| Something else | Look at the log: `%USERPROFILE%\.claude-tools\telegram-data\bridge.log` (it never contains tokens). |
+| Something else | Run `tg status`, then look at the log: `%USERPROFILE%\.claude-tools\telegram-data\bridge.log` (it never contains tokens). |
 
 ---
 

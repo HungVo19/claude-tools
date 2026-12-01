@@ -4,6 +4,7 @@ The bridge between Claude Code sessions and a per-project Telegram bot. `hook.py
 
 ## Rules
 
+- **Only the leader's sender calls Telegram for sessions.** `bridge/sender.py` drains the outbox; hooks and the waiter write outbox items (`bridge/outbox.py`) and make no Telegram call. There is no fallback sender: with no leader, items wait. Diagnostics from every process go to `bridge.log`; `tg status` reads it.
 - **Waiter hooks.** The `PermissionRequest` hook (`bridge/waiter.py`) is the one exception to the 15 s hook limit. It must set an explicit `timeout`, enforce a shorter internal deadline (`MAIN_DEADLINE`, `SUBAGENT_DEADLINE`), emit no decision on any error, never set `onFailure: "block"`, and still exit 0.
 - **Fail open.** When in doubt, print nothing so Claude Code's local dialog stays in charge. `decisions.py` returns `None` for anything unexpected and never guesses an allow. The waiter emits a decision only after it has closed the card itself, so a terminal answer wins any tie.
 - **Monitor.** No busy loops (`MIN_LOOP`), socket timeouts everywhere, nothing on stdout except delivery lines (stdout reaches Claude as user input), never print exceptions, exit when the parent `claude` process is gone. Diagnostics go to `data_dir()/bridge.log`.
