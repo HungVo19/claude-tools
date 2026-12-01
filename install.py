@@ -558,6 +558,37 @@ def unregister_plugin(config_dir: Path) -> None:
         print(f"  ! {' '.join(args)} failed in {config_dir}: {msg}")
 
 
+COPY_SKIP = ("__pycache__", "*.pyc", "*.env", "projects.json", "backup.json",
+             ".credentials.json", "telegram-data")
+
+
+def _gitignored(src: Path) -> set[Path]:
+    """Files and folders under src that .gitignore excludes; empty when src is not
+    in a git checkout (an unzipped copy, which already left them out) or git is missing."""
+    try:
+        r = subprocess.run(["git", "-C", str(src), "ls-files", "-z", "--others", "--ignored",
+                            "--exclude-standard", "--directory", "--", "."],
+                           capture_output=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return set()
+    if r.returncode != 0:
+        return set()
+    return {(src / n.rstrip("/")).resolve()
+            for n in r.stdout.decode("utf-8", "replace").split("\0") if n}
+
+
+def copy_tree(src: Path, dst: Path) -> None:
+    """Copy a tool's folder, leaving out secrets, caches and anything gitignored."""
+    skip = shutil.ignore_patterns(*COPY_SKIP)
+    ignored = _gitignored(src)
+
+    def ignore(folder, names):
+        here = Path(folder).resolve()
+        return set(skip(folder, names)) | {n for n in names if here / n in ignored}
+
+    shutil.copytree(src, dst, dirs_exist_ok=True, ignore=ignore)
+
+
 def install_telegram(add_path: bool) -> None:
     code = DEST / "telegram"
     try:
@@ -565,9 +596,7 @@ def install_telegram(add_path: bool) -> None:
     except (OSError, ValueError):
         old_launcher = None
     shutil.rmtree(code, ignore_errors=True)  # code only; user data lives in telegram-data
-    shutil.copytree(REPO / "telegram", code, dirs_exist_ok=True,
-                    ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.env", "projects.json", "backup.json",
-                                                ".credentials.json", "telegram-data"))
+    copy_tree(REPO / "telegram", code)
     write_monitor_launcher(code, old_launcher)
     fill_monitor_template(code)
     ensure_data_dir()

@@ -161,14 +161,20 @@ class InstallTest(unittest.TestCase):
 PLUGIN_ID = "tg-bridge@ct-local"
 
 
+_REAL_RUN = subprocess.run
+
+
 class FakeCli:
-    """Stands in for subprocess.run: records every call, never runs the real claude CLI."""
+    """Stands in for subprocess.run: records every call, never runs the real claude CLI.
+    git (the installer's .gitignore check) still runs for real and is not recorded."""
 
     def __init__(self, plugins=(), marketplaces=(), fail=()):
         self.calls, self.plugins, self.marketplaces, self.fail = [], list(plugins), list(marketplaces), set(fail)
 
     def __call__(self, argv, **kw):
         argv = list(argv)
+        if argv[:1] == ["git"]:
+            return _REAL_RUN(argv, **kw)
         self.calls.append((argv, kw))
         words = tuple(argv[1:])
         out = ""
@@ -682,6 +688,31 @@ class SidAndZipTest(unittest.TestCase):
             names = zipfile.ZipFile(out).namelist()
         self.assertEqual(sorted(names), ["claude-tools/.gitignore", "claude-tools/install.py",
                                          "claude-tools/telegram/new.py"])
+
+    def test_install_copy_leaves_out_gitignored_files(self):
+        import shutil
+        import install
+        if not shutil.which("git"):
+            self.skipTest("git is not installed")
+        with tempfile.TemporaryDirectory() as td:
+            src, dst = Path(td) / "repo" / "telegram", Path(td) / "dst"
+            (src / "reference" / "deep").mkdir(parents=True)
+            (src / "bridge").mkdir()
+            subprocess.run(["git", "init", "-q", str(src.parent)], check=True)
+            (src.parent / ".gitignore").write_text("telegram/reference/\n*.log\n", encoding="utf-8")
+            for rel in ("hook.py", "bridge/a.py", "bridge/x.log", "reference/p.py",
+                        "reference/deep/q.py", "bot.env"):
+                (src / rel).write_text("#", encoding="utf-8")
+            install.copy_tree(src, dst)
+            got = sorted(p.relative_to(dst).as_posix() for p in dst.rglob("*") if p.is_file())
+            self.assertEqual(got, ["bridge/a.py", "hook.py"])
+            # outside a git checkout (an unzipped copy) only the fixed patterns apply
+            plain, dst2 = Path(td) / "plain", Path(td) / "dst2"
+            shutil.copytree(src, plain, ignore=shutil.ignore_patterns(".git"))
+            install.copy_tree(plain, dst2)
+            got = sorted(p.relative_to(dst2).as_posix() for p in dst2.rglob("*") if p.is_file())
+            self.assertEqual(got, ["bridge/a.py", "bridge/x.log", "hook.py", "reference/deep/q.py",
+                                   "reference/p.py"])
 
 
 if __name__ == "__main__":
