@@ -9,3 +9,6 @@ backup.json
 .credentials.json
 *.env
 CLAUDE.local.md
+
+# third-party reference code, not part of the tools
+telegram/reference/
