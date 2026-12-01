@@ -1,8 +1,7 @@
 """The leader: the one getUpdates poller per bot (holder of PollLock).
 
 poll_once() reads a batch and routes it; sweep() tidies cards whose waiting
-hook is gone; BotWorker is the monitor's long-running thread for one bot. The
-PermissionRequest hook also calls poll_once() itself when no leader exists.
+hook is gone; BotWorker is the monitor's long-running thread for one bot.
 """
 import secrets
 import threading

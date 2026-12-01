@@ -1,22 +1,24 @@
-"""PermissionRequest waiter: posts a card, waits for the tapped answer, emits the decision.
+"""PermissionRequest waiter: queues a card, waits for the tapped answer, emits the decision.
 
-Fails open: on any doubt or error it returns "" so Claude Code's local dialog
-stays in charge. A decision is emitted only after this process closes the card
-itself (close_card returns True), so a terminal answer always wins a tie.
+It never calls Telegram: the card goes out as an outbox item that the leader's
+sender posts (setting the card's message_id), and the outcome goes back as a
+`card_edit` item. Fails open: on any doubt or error it returns "" so Claude
+Code's local dialog stays in charge. A decision is emitted only after this
+process closes the card itself (close_card returns True), so a terminal answer
+always wins a tie.
 """
 import json
 import os
-import threading
 import time
 
-from . import cards, decisions, proc
+from . import blog, cards, decisions, outbox, proc, topics
 
 MAIN_DEADLINE = 23 * 3600
 SUBAGENT_DEADLINE = 600
+POST_WAIT = 120  # no message_id by then: no leader posted it, the terminal decides
 TICK = 0.5
 SESSION_MISSES = 2
 SUBAGENT_LABEL = "🤖 Subagent — "
-NET_TIMEOUT = 5.0  # wall limit for one Telegram call made by the waiter
 
 _RENDER = {"permission": cards.permission_card, "question": cards.question_card,
            "plan": cards.plan_card}
@@ -30,27 +32,16 @@ def _kind(tool_name):
     return "permission"
 
 
-def _net(fn):
-    """Run fn in a daemon thread for at most NET_TIMEOUT. Returns (ok, result)."""
-    box = {}
-
-    def run():
-        try:
-            box["r"] = fn()
-        except BaseException:
-            pass
-    t = threading.Thread(target=run, daemon=True)
-    t.start()
-    t.join(NET_TIMEOUT)
-    return ("r" in box), box.get("r")
-
-
-def _short(api):
-    if hasattr(api, "timeout"):
-        try:
-            api.timeout = NET_TIMEOUT - 0.5
-        except Exception:
-            pass
+def _put(st, kind, sid, **fields):
+    """Queue one item for the leader's sender (never raises). Returns its name or None."""
+    name = None
+    try:
+        name = outbox.put(st, kind, sid, **fields)
+        blog.log(("queued %s %s %s" % (kind, str(sid)[:8], name)) if name
+                 else ("queue failed %s %s" % (kind, str(sid)[:8])))
+    except BaseException:
+        pass
+    return name
 
 
 def _outcome_text(text, outcome):
@@ -61,26 +52,24 @@ def _outcome_text(text, outcome):
     return text + tail
 
 
-def _edit(api, chat_id, message_id, text, outcome):
-    """Best effort: show the outcome and drop the buttons."""
-    try:
-        _net(lambda: api.call("editMessageText", chat_id=chat_id, message_id=message_id,
-                              text=_outcome_text(text, outcome)))
-    except BaseException:
-        pass
-
-
-def _close_and_edit(st, card_id, outcome, api, chat_id, message_id, text):
+def _close_and_edit(st, sid, card_id, outcome):
     if not st.close_card(card_id, outcome):  # someone else closed it: show their outcome
         c = st.get_card(card_id)
         outcome = (c.get("outcome") if isinstance(c, dict) else None) or "answered at the terminal"
-    _edit(api, chat_id, message_id, text, str(outcome))
+    _put(st, "card_edit", sid, card_id=card_id, outcome=str(outcome))
 
 
-def wait_for_answer(st, card_id, deadline, session, poll_fallback,
-                    clock=time.monotonic, sleep=time.sleep):
+def _unposted(st, card_id):
+    """True only when the card reads fine and has no message_id (a failed read is not)."""
+    c = st.get_card(card_id)
+    return isinstance(c, dict) and c.get("message_id") is None
+
+
+def wait_for_answer(st, card_id, deadline, session, clock=time.monotonic, sleep=time.sleep,
+                    post_wait_until=None):
     """The claim dict, or None when the card closed, claude or its session went
-    away, or the deadline passed."""
+    away, the deadline passed, or `post_wait_until` passed with the card still
+    not posted (no message_id: "not sent")."""
     sid = session.get("session_id")
     pid, start = session.get("claude_pid"), session.get("claude_start")  # read once
     misses = 0
@@ -95,37 +84,36 @@ def wait_for_answer(st, card_id, deadline, session, poll_fallback,
         misses = 0 if st.has_session(sid) else misses + 1
         if misses >= SESSION_MISSES:  # gone on consecutive checks, not one racy stat
             return None
-        if clock() >= deadline:
+        now = clock()
+        if now >= deadline:
             return None
-        if poll_fallback is not None:
-            try:
-                poll_fallback()
-            except Exception:
-                pass
+        if post_wait_until is not None and now >= post_wait_until:
+            c = st.get_card(card_id)
+            if isinstance(c, dict):  # a failed read decides nothing: check next tick
+                if c.get("message_id") is None:
+                    return None
+                post_wait_until = None  # posted: no need to read the card again
         sleep(TICK)
 
 
-def handle_permission(payload, project, st, session, api, now=time.time, clock=time.monotonic,
-                      sleep=time.sleep, poll_fallback=None, topic_fn=None, send_fn=None):
+def handle_permission(payload, project, st, session, now=time.time, clock=time.monotonic,
+                      sleep=time.sleep):
     """Whole PermissionRequest flow. Returns the hook's stdout JSON, or ""."""
     card_id = None
     try:
         tool = payload.get("tool_name")
-        chat_id = project.chat_id
-        if not isinstance(tool, str) or not tool or chat_id is None:
+        if not isinstance(tool, str) or not tool or project.chat_id is None:
             return ""
-        if poll_fallback is None:
-            def poll_fallback():
-                return None
         kind = _kind(tool)
         if kind == "question" and not cards.valid_questions(payload.get("tool_input")):
             return ""  # nothing answerable from the phone: leave it to the terminal
+        sid = session.get("session_id")
         agent = payload.get("agent_id") or None
         span = SUBAGENT_DEADLINE if agent else MAIN_DEADLINE
         deadline = clock() + span
         suggestions = payload.get("permission_suggestions")
         record = {
-            "session_id": session.get("session_id"), "agent_id": agent, "kind": kind,
+            "session_id": sid, "agent_id": agent, "kind": kind,
             "tool_name": tool, "tool_input": payload.get("tool_input"),
             "input_hash": cards.input_hash(payload.get("tool_input")),
             "suggestions": suggestions if isinstance(suggestions, list) else [],
@@ -134,50 +122,41 @@ def handle_permission(payload, project, st, session, api, now=time.time, clock=t
         }
         card_id = st.add_card(record)
         try:  # a turn that needed an answer always ends with "Finished" (hook.py)
-            st.update_session(session.get("session_id"), turn_had_card=True)
+            st.update_session(sid, turn_had_card=True)
         except Exception:
             pass
         text, markup = _RENDER[kind](card_id, payload,
                                      label=SUBAGENT_LABEL if agent else "")
-
-        _short(api)
-
-        # Topic setup (reopen, rename, create: several calls) gets its own time
-        # slot, so it can never overrun the card's send: a send still running
-        # after _net gave up would post live buttons for a card already closed.
-        topic_ok = True
-        if topic_fn:
-            topic_ok, _ = _net(lambda: topic_fn(st, project, session, api))
-
-        def send():
-            if send_fn and topic_ok:  # recovers a topic deleted or closed in the Telegram app
-                return send_fn(st, project, session, api, text, markup)
-            topic = session.get("topic_id") if topic_ok else None  # slow setup: General
-            return api.call("sendMessage", chat_id=chat_id, text=text,
-                            message_thread_id=topic, reply_markup=markup)
-        ok, res = _net(send)
-        mid = res.get("message_id") if ok and isinstance(res, dict) else None
-        if not isinstance(mid, int) or isinstance(mid, bool):
-            st.close_card(card_id, "send failed")
+        # The leader's sender posts it (creating the topic if needed) and sets
+        # the card's message_id; a gone session's card uses the snapshot below.
+        if not _put(st, "card", sid, card_id=card_id, text=text, markup=markup,
+                    topic_id=session.get("topic_id"), label=topics.label(session),
+                    transcript_path=session.get("transcript_path")):
+            st.close_card(card_id, "not sent")
             return ""
-        st.update_card(card_id, message_id=mid, chat_id=chat_id, text=text)
+        post_wait_until = clock() + POST_WAIT
 
-        answer = wait_for_answer(st, card_id, deadline, session, poll_fallback,
-                                 clock=clock, sleep=sleep)
+        answer = wait_for_answer(st, card_id, deadline, session, clock=clock, sleep=sleep,
+                                 post_wait_until=post_wait_until)
         if answer is None:
+            if (clock() >= post_wait_until and not st.is_closed(card_id)
+                    and _unposted(st, card_id)):
+                if not st.close_card(card_id, "not sent"):  # closed meanwhile: show that
+                    _close_and_edit(st, sid, card_id, "answered at the terminal")
+                return ""  # nothing posted, nothing to edit
             outcome = "expired" if clock() >= deadline else "answered at the terminal"
-            _close_and_edit(st, card_id, outcome, api, chat_id, mid, text)
+            _close_and_edit(st, sid, card_id, outcome)
             return ""
         decision = decisions.decision_for(record, answer, payload)
         if decision is None:
-            _close_and_edit(st, card_id, "unsupported answer", api, chat_id, mid, text)
+            _close_and_edit(st, sid, card_id, "unsupported answer")
             return ""
         out = json.dumps(decision, ensure_ascii=True)
         outcome = decisions.outcome_for(answer)
         if not st.close_card(card_id, outcome):  # lost the race, e.g. answered at the terminal
-            _close_and_edit(st, card_id, outcome, api, chat_id, mid, text)
+            _close_and_edit(st, sid, card_id, outcome)
             return ""
-        _edit(api, chat_id, mid, text, outcome)
+        _put(st, "card_edit", sid, card_id=card_id, outcome=outcome)
         return out
     except BaseException:
         if card_id is not None:

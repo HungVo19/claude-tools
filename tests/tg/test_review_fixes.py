@@ -319,30 +319,6 @@ class LockingTests(unittest.TestCase):
 
 
 class LeftoverRiskTests(unittest.TestCase):
-    def test_slow_topic_setup_still_posts_the_card_in_general(self):
-        import threading
-        import hook
-        from bridge import waiter
-        from tests.tg.test_hook_waiter import (Ticker, claim_on, fixture, run_waiter,
-                                                sent_api, setup as wsetup)
-        release = threading.Event()
-
-        def slow_topic(st, project, session, api):
-            release.wait(5)  # reopen/rename/create taking longer than the slot
-            return 31
-
-        with temp_data_dir(), unittest.mock.patch.object(waiter, "NET_TIMEOUT", 0.3):
-            project, st, session = wsetup()
-            api = sent_api()
-            out = run_waiter(fixture("permission_bash.json"), project, st, session, api,
-                             Ticker(claim_on(st, 1, {"action": "a", "text": None})),
-                             topic_fn=slow_topic, send_fn=hook.send_message)
-            release.set()
-            sends = [p for m, p in api.calls if m == "sendMessage"]
-            self.assertEqual(len(sends), 1)
-            self.assertIsNone(sends[0]["message_thread_id"])
-            self.assertTrue(out)  # answered: the card went out and was used
-
     def test_one_completion_closes_one_card(self):
         import hook
         with temp_data_dir():

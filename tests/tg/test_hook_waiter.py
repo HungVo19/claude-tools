@@ -1,16 +1,18 @@
 import json
 import os
+import threading
+import time
 import unittest
 from unittest import mock
 
 import hook
-from bridge import config, decisions, lock, paths, proc, state, waiter
-from bridge.telegram_api import TelegramError
-from tests.tg.fakes import FakeApi, make_payload, temp_data_dir
+from bridge import cards, config, decisions, outbox, paths, proc, state, waiter
+from tests.tg.fakes import make_payload, temp_data_dir  # noqa: F401
 
 FIX = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures")
 ME = (os.getpid(), proc.start_time(os.getpid()))
 DEAD = (4242, 1000)  # pid/start pair that never matches a live process
+ALLOW = {"action": "a", "text": None}
 
 
 def fixture(name, **over):
@@ -54,22 +56,25 @@ def setup(chat_id=77, claude=ME, topic_id=31):
     return project, st, session
 
 
-def sent_api(**extra):
-    responses = {"sendMessage": [{"message_id": 555}]}
-    responses.update(extra)
-    return FakeApi(responses=responses)
-
-
-def run_waiter(payload, project, st, session, api, ticker, **kw):
-    return waiter.handle_permission(payload, project, st, session, api,
+def run_waiter(payload, project, st, session, ticker, **kw):
+    return waiter.handle_permission(payload, project, st, session,
                                     now=lambda: 1_000_000.0, clock=ticker.clock,
                                     sleep=ticker.sleep, **kw)
 
 
 def only_card(st):
-    cards = st._cards()
-    assert len(cards) == 1, cards
-    return cards[0]
+    cards_ = st._cards()
+    assert len(cards_) == 1, cards_
+    return cards_[0]
+
+
+def queued(st, kind=None):
+    """The outbox items, oldest first (optionally only one kind)."""
+    return [i for _, i in outbox.pending(st) if kind is None or i["kind"] == kind]
+
+
+def edit_outcomes(st):
+    return [i["outcome"] for i in queued(st, "card_edit")]
 
 
 def claim_on(st, n, answer):
@@ -79,31 +84,159 @@ def claim_on(st, n, answer):
     return tick
 
 
+def posted(st, then=None):
+    """Tick 1: the leader's sender has posted the card (it sets message_id)."""
+    def tick(i):
+        if i == 1:
+            st.update_card(only_card(st)["card_id"], message_id=555, chat_id=77)
+        if then:
+            then(i)
+    return tick
+
+
+def no_api(calls):
+    def factory(token):
+        calls.append(token)
+        raise AssertionError("the PermissionRequest hook made an Api")
+    return factory
+
+
+def run_hook_async(payload, api_factory):
+    """hook.main in a thread (it really waits); returns (thread, box)."""
+    box = {}
+
+    def go():
+        box["out"] = hook.main(json.dumps(payload), {"CLAUDE_CONFIG_DIR": os.getcwd()},
+                               api_factory=api_factory, proc_info=ME)
+    t = threading.Thread(target=go, daemon=True)
+    t.start()
+    return t, box
+
+
+def wait_for(fn, timeout=2.0):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        got = fn()
+        if got:
+            return got
+        time.sleep(0.02)
+    return fn()
+
+
+class OutboxWaiterTests(unittest.TestCase):
+    def test_post_wait(self):
+        self.assertEqual(waiter.POST_WAIT, 120)
+
+    def test_card_is_queued_not_sent(self):
+        with temp_data_dir():
+            _, st, _ = setup()
+            calls = []
+            with mock.patch.object(waiter, "MAIN_DEADLINE", 10):  # fail, don't hang
+                t, box = run_hook_async(fixture("permission_bash.json"), no_api(calls))
+                items = wait_for(lambda: queued(st, "card"))
+                self.assertEqual(len(items), 1)
+                card = only_card(st)
+                self.assertEqual(items[0]["card_id"], card["card_id"])
+                st.update_card(card["card_id"], message_id=555, chat_id=77)
+                st.write_claim(card["card_id"], ALLOW)
+                t.join(5)
+            self.assertFalse(t.is_alive())
+            self.assertEqual(json.loads(box["out"])["hookSpecificOutput"]["decision"],
+                             {"behavior": "allow"})
+            edits = queued(st, "card_edit")
+            self.assertEqual(len(edits), 1)
+            self.assertEqual(edits[0]["card_id"], card["card_id"])
+            self.assertEqual(edits[0]["outcome"], decisions.outcome_for(ALLOW))
+            self.assertEqual(edits[0]["outcome"], "allowed")
+            self.assertEqual(calls, [])
+
+    def test_card_not_posted_in_time_falls_back_to_terminal(self):
+        with temp_data_dir():
+            project, st, session = setup()
+            t = Ticker()
+            start = t.clock()
+            out = run_waiter(fixture("permission_bash.json"), project, st, session, t)
+            self.assertEqual(out, "")
+            card = only_card(st)
+            self.assertEqual((card["status"], card["outcome"]), ("closed", "not sent"))
+            self.assertGreaterEqual(t.clock() - start, waiter.POST_WAIT)
+            self.assertLessEqual(t.clock() - start, waiter.POST_WAIT + 1)
+            self.assertEqual(len(queued(st, "card")), 1)
+            self.assertEqual(queued(st, "card_edit"), [])
+
+    def test_subagent_card_not_posted_gives_up_at_post_wait(self):
+        with temp_data_dir():
+            project, st, session = setup()
+            t = Ticker()
+            start = t.clock()
+            out = run_waiter(fixture("permission_bash.json", agent_id="ag1"), project, st,
+                             session, t)
+            self.assertEqual(out, "")
+            self.assertLess(t.clock() - start, waiter.SUBAGENT_DEADLINE)
+            self.assertEqual(only_card(st)["outcome"], "not sent")
+
+    def test_posted_card_waits_past_post_wait(self):
+        with temp_data_dir():
+            project, st, session = setup()
+            t = Ticker(posted(st, then=lambda i: i == 400 and st.write_claim(
+                only_card(st)["card_id"], ALLOW)))
+            out = run_waiter(fixture("permission_bash.json"), project, st, session, t)
+            self.assertEqual(json.loads(out)["hookSpecificOutput"]["decision"],
+                             {"behavior": "allow"})
+            self.assertEqual(t.n, 400)  # 200 s: well past POST_WAIT
+
+    def test_waiter_makes_no_api_calls(self):
+        with temp_data_dir():
+            _, st, _ = setup()
+            calls = []
+            with mock.patch.object(waiter, "MAIN_DEADLINE", 10):
+                t, box = run_hook_async(fixture("permission_bash.json"), no_api(calls))
+                item = wait_for(lambda: queued(st, "card"))[0]
+                st.update_card(item["card_id"], message_id=7, chat_id=77)
+                st.write_claim(item["card_id"], ALLOW)
+                t.join(5)
+            self.assertEqual(json.loads(box["out"])["hookSpecificOutput"]["decision"],
+                             {"behavior": "allow"})
+            self.assertEqual(calls, [])
+            self.assertEqual(only_card(st)["outcome"], "allowed")
+            self.assertEqual(edit_outcomes(st), ["allowed"])
+
+    def test_queue_failure_falls_back_to_terminal_at_once(self):
+        with temp_data_dir():
+            project, st, session = setup()
+            t = Ticker()
+            with mock.patch.object(outbox, "put", lambda *a, **k: None):
+                out = run_waiter(fixture("permission_bash.json"), project, st, session, t)
+            self.assertEqual(out, "")
+            self.assertEqual(t.slept, [])
+            card = only_card(st)
+            self.assertEqual((card["status"], card["outcome"]), ("closed", "not sent"))
+
+
 class WaiterTests(unittest.TestCase):
     def test_waiter_returns_claim(self):
         with temp_data_dir():
             project, st, session = setup()
             p = fixture("permission_bash.json")
-            api = sent_api()
-            t = Ticker(claim_on(st, 1, {"action": "a", "text": None}))
-            out = run_waiter(p, project, st, session, api, t)
+            t = Ticker(claim_on(st, 1, ALLOW))
+            out = run_waiter(p, project, st, session, t)
             card = only_card(st)
-            self.assertEqual(json.loads(out), decisions.decision_for(
-                card, {"action": "a", "text": None}, p))
+            self.assertEqual(json.loads(out), decisions.decision_for(card, ALLOW, p))
             self.assertEqual(t.slept, [0.5])
-            send = api.calls[0]
-            self.assertEqual(send[0], "sendMessage")
-            self.assertEqual(send[1]["chat_id"], 77)
-            self.assertEqual(send[1]["message_thread_id"], 31)
-            self.assertIn("npm test", send[1]["text"])
-            self.assertIn("inline_keyboard", send[1]["reply_markup"])
-            edit = api.calls[-1]
-            self.assertEqual(edit[0], "editMessageText")
-            self.assertEqual(edit[1]["message_id"], 555)
-            self.assertEqual(edit[1]["chat_id"], 77)
-            self.assertNotIn("reply_markup", edit[1])
-            self.assertTrue(edit[1]["text"].endswith("\n\n→ Allowed"))
-            self.assertTrue(edit[1]["text"].startswith(send[1]["text"]))
+            item, edit = queued(st)
+            self.assertEqual(item["kind"], "card")
+            self.assertEqual(item["session_id"], "s1")
+            self.assertEqual(item["card_id"], card["card_id"])
+            self.assertEqual(item["topic_id"], 31)
+            self.assertEqual(item["label"], "t")
+            self.assertIn("transcript_path", item)
+            self.assertIn("npm test", item["text"])
+            self.assertIn("inline_keyboard", item["markup"])
+            self.assertEqual(edit["kind"], "card_edit")
+            self.assertEqual(edit["card_id"], card["card_id"])
+            self.assertEqual(edit["outcome"], "allowed")
+            self.assertTrue(waiter._outcome_text(item["text"], "allowed")
+                            .endswith("\n\n→ Allowed"))
             self.assertEqual(card["status"], "closed")
             self.assertEqual(card["outcome"], "allowed")
 
@@ -116,7 +249,7 @@ class WaiterTests(unittest.TestCase):
             def tick(i):
                 seen.update(only_card(st))
                 st.write_claim(seen["card_id"], {"action": "d", "text": None})
-            run_waiter(p, project, st, session, sent_api(), Ticker(tick))
+            run_waiter(p, project, st, session, Ticker(tick))
             self.assertEqual(seen["session_id"], "s1")
             self.assertIsNone(seen["agent_id"])
             self.assertEqual(seen["kind"], "permission")
@@ -127,42 +260,44 @@ class WaiterTests(unittest.TestCase):
             self.assertEqual(seen["expiry"], 1_000_000.0 + waiter.MAIN_DEADLINE)
             self.assertEqual(seen["waiter_pid"], os.getpid())
             self.assertEqual(seen["waiter_start"], proc.start_time(os.getpid()))
-            self.assertEqual(seen["message_id"], 555)
-            self.assertEqual(seen["chat_id"], 77)
-            self.assertTrue(seen["text"].startswith("🔐 Bash"))
+            self.assertNotIn("message_id", seen)  # the sender sets it once posted
             self.assertEqual(seen["status"], "open")
+
+    def test_turn_had_card_is_set(self):
+        with temp_data_dir():
+            project, st, session = setup()
+            run_waiter(fixture("permission_bash.json"), project, st, session,
+                       Ticker(claim_on(st, 1, ALLOW)))
+            self.assertTrue(st.get_session("s1")["turn_had_card"])
 
     def test_waiter_silent_when_card_closed_locally(self):
         with temp_data_dir():
             project, st, session = setup()
-            api = sent_api()
 
             def tick(i):
                 if i == 3:
                     st.close_card(only_card(st)["card_id"], "answered at the terminal")
-            out = run_waiter(fixture("permission_bash.json"), project, st, session, api,
+            out = run_waiter(fixture("permission_bash.json"), project, st, session,
                              Ticker(tick))
             self.assertEqual(out, "")
             self.assertEqual(only_card(st)["outcome"], "answered at the terminal")
-            self.assertEqual(api.calls[-1][0], "editMessageText")
-            self.assertTrue(api.calls[-1][1]["text"].endswith("→ Answered at the terminal"))
+            self.assertEqual(edit_outcomes(st), ["answered at the terminal"])
 
     def test_waiter_silent_when_claude_gone(self):
         with temp_data_dir():
             project, st, session = setup(claude=DEAD)
             t = Ticker()
-            out = run_waiter(fixture("permission_bash.json"), project, st, session,
-                             sent_api(), t)
+            out = run_waiter(fixture("permission_bash.json"), project, st, session, t)
             self.assertEqual(out, "")
             self.assertLessEqual(sum(t.slept), 3)
             self.assertEqual(only_card(st)["status"], "closed")
+            self.assertEqual(edit_outcomes(st), ["answered at the terminal"])
 
     def test_claude_check_skipped_without_start(self):
         with temp_data_dir():
             project, st, session = setup(claude=(4242, None))
-            t = Ticker(claim_on(st, 2, {"action": "a", "text": None}))
-            out = run_waiter(fixture("permission_bash.json"), project, st, session,
-                             sent_api(), t)
+            t = Ticker(claim_on(st, 2, ALLOW))
+            out = run_waiter(fixture("permission_bash.json"), project, st, session, t)
             self.assertEqual(json.loads(out)["hookSpecificOutput"]["decision"],
                              {"behavior": "allow"})
 
@@ -173,38 +308,17 @@ class WaiterTests(unittest.TestCase):
             def tick(i):
                 st.remove_session("s1")
             out = run_waiter(fixture("permission_bash.json"), project, st, session,
-                             sent_api(), Ticker(tick))
+                             Ticker(tick))
             self.assertEqual(out, "")
             self.assertEqual(only_card(st)["status"], "closed")
-
-    def test_waiter_without_network_emits_nothing(self):
-        with temp_data_dir():
-            project, st, session = setup()
-            api = FakeApi(responses={"sendMessage": [TelegramError("down")]})
-            t = Ticker()
-            out = run_waiter(fixture("permission_bash.json"), project, st, session, api, t)
-            self.assertEqual(out, "")
-            self.assertEqual(t.slept, [])
-            self.assertEqual([c[0] for c in api.calls], ["sendMessage"])
-            card = only_card(st)
-            self.assertEqual((card["status"], card["outcome"]), ("closed", "send failed"))
-
-    def test_send_without_message_id_emits_nothing(self):
-        with temp_data_dir():
-            project, st, session = setup()
-            api = FakeApi(responses={"sendMessage": [{}]})
-            out = run_waiter(fixture("permission_bash.json"), project, st, session, api, Ticker())
-            self.assertEqual(out, "")
-            self.assertEqual(only_card(st)["outcome"], "send failed")
 
     def test_subagent_deadline_shorter(self):
         with temp_data_dir():
             project, st, session = setup()
-            t = Ticker()
+            t = Ticker(posted(st))
             start = t.clock()
-            api = sent_api()
             out = run_waiter(fixture("permission_bash.json", agent_id="ag1"), project, st,
-                             session, api, t)
+                             session, t)
             self.assertEqual(out, "")
             self.assertLessEqual(t.clock() - start, waiter.SUBAGENT_DEADLINE)
             self.assertGreaterEqual(t.clock() - start, waiter.SUBAGENT_DEADLINE - 0.5)
@@ -212,7 +326,7 @@ class WaiterTests(unittest.TestCase):
             self.assertEqual(card["agent_id"], "ag1")
             self.assertLessEqual(card["expiry"] - 1_000_000.0, 600)
             self.assertEqual(card["outcome"], "expired")
-            self.assertTrue(api.calls[-1][1]["text"].endswith("→ Expired"))
+            self.assertEqual(edit_outcomes(st), ["expired"])
 
     def test_main_deadline(self):
         self.assertEqual(waiter.MAIN_DEADLINE, 23 * 3600)
@@ -223,17 +337,16 @@ class WaiterTests(unittest.TestCase):
     def test_claim_loses_race_with_terminal_close(self):
         with temp_data_dir():
             project, st, session = setup()
-            api = sent_api()
 
             def tick(i):
                 cid = only_card(st)["card_id"]
-                st.write_claim(cid, {"action": "a", "text": None})
+                st.write_claim(cid, ALLOW)
                 st.close_card(cid, "answered at the terminal")
-            out = run_waiter(fixture("permission_bash.json"), project, st, session, api,
+            out = run_waiter(fixture("permission_bash.json"), project, st, session,
                              Ticker(tick))
             self.assertEqual(out, "")
             self.assertEqual(only_card(st)["outcome"], "answered at the terminal")
-            self.assertFalse(any("Allowed" in c[1].get("text", "") for c in api.calls))
+            self.assertEqual(edit_outcomes(st), ["answered at the terminal"])
 
     def test_unsupported_claim_emits_nothing(self):
         with temp_data_dir():
@@ -241,31 +354,31 @@ class WaiterTests(unittest.TestCase):
             for answer in ({"action": "s7", "text": None}, {"action": "pa", "text": None},
                            ["garbage"]):
                 out = run_waiter(fixture("permission_bash.json"), project, st, session,
-                                 sent_api(), Ticker(lambda i, a=answer: [
+                                 Ticker(lambda i, a=answer: [
                                      st.write_claim(c["card_id"], a)
                                      for c in st.open_cards("s1")]))
                 self.assertEqual(out, "", answer)
             outcomes = sorted(c["outcome"] for c in st._cards())
             self.assertEqual(outcomes, ["unsupported answer"] * 3)
+            self.assertEqual(edit_outcomes(st), ["unsupported answer"] * 3)
 
     def test_non_ascii_answer_is_escaped(self):
         with temp_data_dir():
             project, st, session = setup()
             p = fixture("permission_question.json")
             answer = {"action": "answers", "answers": {"0": "Tiếng Việt ✓ 日本"}}
-            api = sent_api()
-            out = run_waiter(p, project, st, session, api, Ticker(claim_on(st, 1, answer)))
+            out = run_waiter(p, project, st, session, Ticker(claim_on(st, 1, answer)))
             out.encode("ascii")  # cp1252-safe
             d = json.loads(out)["hookSpecificOutput"]["decision"]
             self.assertEqual(d["updatedInput"]["answers"], {"Which database?": "Tiếng Việt ✓ 日本"})
             self.assertEqual(d["updatedInput"]["questions"], p["tool_input"]["questions"])
             self.assertEqual(only_card(st)["kind"], "question")
-            self.assertTrue(api.calls[-1][1]["text"].endswith("→ Answered"))
+            self.assertEqual(edit_outcomes(st), ["answered"])
 
     def test_deny_with_note_non_ascii(self):
         with temp_data_dir():
             project, st, session = setup()
-            out = run_waiter(fixture("permission_bash.json"), project, st, session, sent_api(),
+            out = run_waiter(fixture("permission_bash.json"), project, st, session,
                              Ticker(claim_on(st, 1, {"action": "n", "text": "không — dùng yarn"})))
             out.encode("ascii")
             self.assertEqual(json.loads(out)["hookSpecificOutput"]["decision"]["message"],
@@ -275,85 +388,69 @@ class WaiterTests(unittest.TestCase):
         with temp_data_dir():
             project, st, session = setup()
             p = fixture("permission_plan.json")
-            api = sent_api()
-            out = run_waiter(p, project, st, session, api,
+            out = run_waiter(p, project, st, session,
                              Ticker(claim_on(st, 1, {"action": "pa", "text": None})))
             d = json.loads(out)["hookSpecificOutput"]["decision"]
             self.assertEqual(d["updatedPermissions"][0]["mode"], "auto")
             card = only_card(st)
             self.assertEqual((card["kind"], card["outcome"]), ("plan", "approved"))
-            self.assertIn("Plan ready", api.calls[0][1]["text"])
+            self.assertIn("Plan ready", queued(st, "card")[0]["text"])
 
-    def test_poll_fallback_called_and_errors_swallowed(self):
+    def test_edit_queue_failure_still_returns_decision(self):
         with temp_data_dir():
             project, st, session = setup()
-            calls = []
+            real = outbox.put
 
-            def fallback():
-                calls.append(1)
-                raise RuntimeError("boom")
-            out = run_waiter(fixture("permission_bash.json"), project, st, session, sent_api(),
-                             Ticker(claim_on(st, 3, {"action": "a", "text": None})),
-                             poll_fallback=fallback)
-            self.assertEqual(len(calls), 3)
-            self.assertNotEqual(out, "")
-
-    def test_edit_failure_still_returns_decision(self):
-        with temp_data_dir():
-            project, st, session = setup()
-            api = sent_api(editMessageText=[TelegramError("gone")])
-            out = run_waiter(fixture("permission_bash.json"), project, st, session, api,
-                             Ticker(claim_on(st, 1, {"action": "a", "text": None})))
+            def put(st_, kind, sid, **fields):
+                return None if kind == "card_edit" else real(st_, kind, sid, **fields)
+            with mock.patch.object(outbox, "put", put):
+                out = run_waiter(fixture("permission_bash.json"), project, st, session,
+                                 Ticker(claim_on(st, 1, ALLOW)))
             self.assertEqual(json.loads(out)["hookSpecificOutput"]["decision"],
                              {"behavior": "allow"})
 
-    def test_creates_topic_when_missing(self):
+    def test_card_without_topic_is_left_to_the_sender(self):
         with temp_data_dir():
             project, st, session = setup(topic_id=None)
-            api = sent_api(createForumTopic=[{"message_thread_id": 44}])
-            run_waiter(fixture("permission_bash.json"), project, st, session, api,
-                       Ticker(claim_on(st, 1, {"action": "a", "text": None})),
-                       topic_fn=hook.ensure_topic)
-            self.assertEqual(api.calls[0][0], "createForumTopic")
-            self.assertEqual(api.calls[1][1]["message_thread_id"], 44)
+            run_waiter(fixture("permission_bash.json"), project, st, session,
+                       Ticker(claim_on(st, 1, ALLOW)))
+            item = queued(st, "card")[0]
+            self.assertIsNone(item["topic_id"])  # the sender creates the topic
+            self.assertIsNone(st.get_session("s1").get("topic_id"))
 
     def test_subagent_card_is_labelled(self):
         with temp_data_dir():
             project, st, session = setup()
-            api = sent_api()
             run_waiter(fixture("permission_bash.json", agent_id="ag1"), project, st, session,
-                       api, Ticker(claim_on(st, 1, {"action": "a", "text": None})))
-            self.assertTrue(api.calls[0][1]["text"].startswith("🤖 Subagent — 🔐 Bash"))
-            api = sent_api()
+                       Ticker(claim_on(st, 1, ALLOW)))
+            self.assertTrue(queued(st, "card")[0]["text"].startswith("🤖 Subagent — 🔐 Bash"))
             run_waiter(fixture("permission_bash.json"), project, st, session,
-                       api, Ticker(lambda i: [st.write_claim(c["card_id"], {"action": "a"})
-                                               for c in st.open_cards("s1")]))
-            self.assertTrue(api.calls[0][1]["text"].startswith("🔐 Bash"))
+                       Ticker(lambda i: [st.write_claim(c["card_id"], {"action": "a"})
+                                         for c in st.open_cards("s1")]))
+            self.assertTrue(queued(st, "card")[1]["text"].startswith("🔐 Bash"))
 
     def test_subagent_label_stays_within_cap(self):
-        from bridge import cards
         with temp_data_dir():
             project, st, session = setup()
-            api = sent_api()
             p = fixture("permission_plan.json", agent_id="ag1",
                         tool_input={"plan": "x" * 3000 + "😀" * 2000})
-            run_waiter(p, project, st, session, api,
+            run_waiter(p, project, st, session,
                        Ticker(claim_on(st, 1, {"action": "pm", "text": None})))
-            sent = api.calls[0][1]["text"]
+            sent = queued(st, "card")[0]["text"]
             self.assertTrue(sent.startswith("🤖 Subagent — 📋 Plan ready"))
             self.assertLessEqual(cards._u16(sent), cards.MAX_TEXT)
-            self.assertLessEqual(cards._u16(api.calls[-1][1]["text"]), cards.MAX_TEXT)
+            outcome = edit_outcomes(st)[0]
+            self.assertLessEqual(cards._u16(waiter._outcome_text(sent, outcome)), cards.MAX_TEXT)
 
     def test_question_without_valid_questions_is_silent(self):
         with temp_data_dir():
             project, st, session = setup()
-            api = sent_api()
             for ti in ({"questions": []}, {"questions": [{"question": 3}, "x"]}, {}, None):
                 p = fixture("permission_question.json", tool_input=ti)
                 t = Ticker()
-                self.assertEqual(run_waiter(p, project, st, session, api, t), "")
+                self.assertEqual(run_waiter(p, project, st, session, t), "")
                 self.assertEqual(t.slept, [])
-            self.assertEqual(api.calls, [])
+            self.assertEqual(queued(st), [])
             self.assertEqual(st._cards(), [])
 
     def test_transient_read_failures_do_not_end_wait(self):
@@ -372,9 +469,8 @@ class WaiterTests(unittest.TestCase):
             st.get_session = flaky("gs", real_gs, None)
             st.get_card = flaky("gc", real_gc, None)
             st.has_session = flaky("hs", real_hs, False)
-            t = Ticker(claim_on(st, 3, {"action": "a", "text": None}))
-            out = run_waiter(fixture("permission_bash.json"), project, st, session,
-                             sent_api(), t)
+            t = Ticker(claim_on(st, 3, ALLOW))
+            out = run_waiter(fixture("permission_bash.json"), project, st, session, t)
             self.assertEqual(json.loads(out)["hookSpecificOutput"]["decision"],
                              {"behavior": "allow"})
             self.assertEqual(t.n, 3)
@@ -384,133 +480,9 @@ class WaiterTests(unittest.TestCase):
             project, st, session = setup()
             on_disk = dict(session, claude_pid=DEAD[0], claude_start=DEAD[1])
             st.put_session(on_disk)  # a rewrite on disk must not change who we watch
-            out = run_waiter(fixture("permission_bash.json"), project, st, session, sent_api(),
-                             Ticker(claim_on(st, 2, {"action": "a", "text": None})))
+            out = run_waiter(fixture("permission_bash.json"), project, st, session,
+                             Ticker(claim_on(st, 2, ALLOW)))
             self.assertNotEqual(out, "")
-
-    def test_no_leader_hook_polls_itself(self):
-        with temp_data_dir():
-            _, st, _ = setup()
-
-            class BotApi(FakeApi):
-                """A bot with no leader: the tap only arrives through the hook's own poll."""
-                def call(self, method, **params):
-                    self.calls.append((method, params))
-                    if method == "sendMessage":
-                        return {"message_id": 7}
-                    if method == "getUpdates":
-                        cards_ = st.open_cards("s1")
-                        if not cards_:
-                            return []
-                        return [{"update_id": 50, "callback_query": {
-                            "id": "q1", "from": {"id": 5}, "data": cards_[0]["card_id"] + ":a",
-                            "message": {"message_id": 7, "chat": {"id": 77, "type": "private"}}}}]
-                    return {}
-            api = BotApi()
-            with mock.patch.object(waiter, "MAIN_DEADLINE", 3):  # fail, don't hang, if unwired
-                out = hook.main(json.dumps(fixture("permission_bash.json")),
-                                {"CLAUDE_CONFIG_DIR": os.getcwd()},
-                                api_factory=lambda token: api, proc_info=ME)
-            self.assertNotEqual(out, "")
-            self.assertEqual(json.loads(out)["hookSpecificOutput"]["decision"],
-                             {"behavior": "allow"})
-            methods = [c[0] for c in api.calls]
-            self.assertIn("getUpdates", methods)
-            self.assertIn("answerCallbackQuery", methods)
-            gu = [p for m, p in api.calls if m == "getUpdates"][0]
-            self.assertEqual(gu["timeout"], 2)
-            self.assertEqual(st.get_offset(), 51)
-            other = lock.PollLock(st.dir)  # released once the hook is done
-            self.assertTrue(other.try_acquire())
-            other.release()
-
-    def tap_api(self, st, fail=None):
-        class BotApi(FakeApi):
-            def call(self, method, **params):
-                self.calls.append((method, params))
-                if method == "sendMessage":
-                    return {"message_id": 7}
-                if method == "getUpdates":
-                    if fail is not None:
-                        raise fail
-                    cards_ = st.open_cards("s1")
-                    if not cards_:
-                        return []
-                    return [{"update_id": 50, "callback_query": {
-                        "id": "q1", "from": {"id": 5}, "data": cards_[0]["card_id"] + ":a",
-                        "message": {"message_id": 7, "chat": {"id": 77, "type": "private"}}}}]
-                return {}
-        return BotApi()
-
-    def test_hook_fallback_does_not_cache_a_bad_config(self):
-        with temp_data_dir():
-            _, st, _ = setup()
-            api = self.tap_api(st)
-            real = config.load
-            n = []
-
-            def flaky_load():  # call 1 is find_project; call 2 is the fallback's first load
-                n.append(1)
-                return config.Config(None, {}) if len(n) == 2 else real()
-            with mock.patch.object(waiter, "MAIN_DEADLINE", 4), \
-                    mock.patch.object(config, "load", flaky_load):
-                out = hook.main(json.dumps(fixture("permission_bash.json")),
-                                {"CLAUDE_CONFIG_DIR": os.getcwd()},
-                                api_factory=lambda token: api, proc_info=ME)
-            self.assertNotEqual(out, "")
-            self.assertEqual(json.loads(out)["hookSpecificOutput"]["decision"],
-                             {"behavior": "allow"})
-            self.assertGreaterEqual(len(n), 3)  # the bad load was retried, not cached
-
-    def test_hook_fallback_backs_off_on_errors(self):
-        with temp_data_dir():
-            _, st, _ = setup()
-            api = self.tap_api(st, fail=TelegramError("down", 500))
-            with mock.patch.object(waiter, "MAIN_DEADLINE", 3):
-                out = hook.main(json.dumps(fixture("permission_bash.json")),
-                                {"CLAUDE_CONFIG_DIR": os.getcwd()},
-                                api_factory=lambda token: api, proc_info=ME)
-            self.assertEqual(out, "")
-            self.assertEqual([c[0] for c in api.calls].count("getUpdates"), 1)
-
-    def test_hook_fallback_api_has_short_socket_timeouts(self):
-        with temp_data_dir():
-            _, st, _ = setup()
-            made = []
-
-            def factory(token):
-                a = self.tap_api(st)
-                a.timeout, a.poll_slack = 1.5, 10
-                made.append(a)
-                return a
-            hook.main(json.dumps(fixture("permission_bash.json")),
-                      {"CLAUDE_CONFIG_DIR": os.getcwd()}, api_factory=factory, proc_info=ME)
-            pollers = [a for a in made if "getUpdates" in [c[0] for c in a.calls]]
-            self.assertEqual(len(pollers), 1)
-            self.assertEqual((pollers[0].timeout, pollers[0].poll_slack), (4, 3))
-
-    def test_hook_does_not_poll_while_a_leader_holds_the_lock(self):
-        with temp_data_dir():
-            _, st, _ = setup()
-            holder = lock.PollLock(st.dir)
-            self.assertTrue(holder.try_acquire())
-            try:
-                class TapApi(FakeApi):
-                    def call(self, method, **params):
-                        r = super().call(method, **params)
-                        if method == "sendMessage":
-                            for c in st.open_cards("s1"):
-                                st.write_claim(c["card_id"], {"action": "d", "text": None})
-                        return r
-                api = TapApi(responses={"sendMessage": [{"message_id": 7}]})
-                out = hook.main(json.dumps(fixture("permission_bash.json")),
-                                {"CLAUDE_CONFIG_DIR": os.getcwd()},
-                                api_factory=lambda token: api, proc_info=ME)
-                self.assertEqual(json.loads(out)["hookSpecificOutput"]["decision"]["behavior"],
-                                 "deny")
-                self.assertNotIn("getUpdates", [c[0] for c in api.calls])
-            finally:
-                holder.release()
 
 
 class WaitForAnswerTests(unittest.TestCase):
@@ -518,11 +490,11 @@ class WaitForAnswerTests(unittest.TestCase):
         with temp_data_dir():
             _, st, session = setup()
             cid = st.add_card({"session_id": "s1"})
-            st.write_claim(cid, {"action": "a", "text": None})
+            st.write_claim(cid, ALLOW)
             t = Ticker()
-            got = waiter.wait_for_answer(st, cid, t.clock() + 10, session, lambda: None,
+            got = waiter.wait_for_answer(st, cid, t.clock() + 10, session,
                                          clock=t.clock, sleep=t.sleep)
-            self.assertEqual(got, {"action": "a", "text": None})
+            self.assertEqual(got, ALLOW)
             self.assertEqual(t.slept, [])
 
     def test_deadline(self):
@@ -530,7 +502,7 @@ class WaitForAnswerTests(unittest.TestCase):
             _, st, session = setup()
             cid = st.add_card({"session_id": "s1"})
             t = Ticker()
-            got = waiter.wait_for_answer(st, cid, t.clock() + 2, session, lambda: None,
+            got = waiter.wait_for_answer(st, cid, t.clock() + 2, session,
                                          clock=t.clock, sleep=t.sleep)
             self.assertIsNone(got)
             self.assertEqual(t.slept, [0.5] * 4)
@@ -540,62 +512,97 @@ class WaitForAnswerTests(unittest.TestCase):
             _, st, session = setup()
             t = Ticker()
             self.assertIsNone(waiter.wait_for_answer(st, "abcdefabcdef", t.clock() + 10, session,
-                                                     lambda: None, clock=t.clock, sleep=t.sleep))
+                                                     clock=t.clock, sleep=t.sleep))
+
+    def test_post_wait_ends_an_unposted_card(self):
+        with temp_data_dir():
+            _, st, session = setup()
+            cid = st.add_card({"session_id": "s1"})
+            t = Ticker()
+            got = waiter.wait_for_answer(st, cid, t.clock() + 100, session, t.clock, t.sleep,
+                                         t.clock() + 2)
+            self.assertIsNone(got)
+            self.assertEqual(t.slept, [0.5] * 4)
+
+    def test_post_wait_failed_card_read_decides_nothing(self):
+        with temp_data_dir():
+            _, st, session = setup()
+            cid = st.add_card({"session_id": "s1"})
+            real, n = st.get_card, []
+
+            def flaky(*a, **k):  # the first read after POST_WAIT fails
+                n.append(1)
+                return None if len(n) == 1 else real(*a, **k)
+            st.get_card = flaky
+            t = Ticker()
+            got = waiter.wait_for_answer(st, cid, t.clock() + 100, session, t.clock, t.sleep,
+                                         t.clock() + 2)
+            self.assertIsNone(got)
+            self.assertEqual(t.slept, [0.5] * 5)  # one tick later, not never
+
+    def test_post_wait_ignored_once_posted(self):
+        with temp_data_dir():
+            _, st, session = setup()
+            cid = st.add_card({"session_id": "s1"})
+            st.update_card(cid, message_id=9)
+            t = Ticker()
+            got = waiter.wait_for_answer(st, cid, t.clock() + 5, session, t.clock, t.sleep,
+                                         t.clock() + 2)
+            self.assertIsNone(got)
+            self.assertEqual(t.slept, [0.5] * 10)  # ran to the deadline
 
 
 class HookPermissionTests(unittest.TestCase):
-    def run_hook(self, payload, api, proc_info=ME):
-        return hook.main(json.dumps(payload), {"CLAUDE_CONFIG_DIR": os.getcwd()},
-                         api_factory=lambda token: api, proc_info=proc_info)
+    def run_hook(self, payload, proc_info=ME):
+        calls = []
+        out = hook.main(json.dumps(payload), {"CLAUDE_CONFIG_DIR": os.getcwd()},
+                        api_factory=no_api(calls), proc_info=proc_info)
+        self.assertEqual(calls, [])
+        return out
 
     def test_without_chat_id_returns_nothing(self):
         with temp_data_dir():
-            setup(chat_id=None)
-            api = sent_api()
-            self.assertEqual(self.run_hook(fixture("permission_bash.json"), api), "")
-            self.assertEqual(api.calls, [])
+            _, st, _ = setup(chat_id=None)
+            self.assertEqual(self.run_hook(fixture("permission_bash.json")), "")
+            self.assertEqual(queued(st), [])
 
     def test_registers_session_and_claude_gone_is_silent(self):
         with temp_data_dir():
             _, st, _ = setup()
             p = fixture("permission_bash.json", session_id="fresh1")
-            api = sent_api(createForumTopic=[{"message_thread_id": 9}])
-            out = self.run_hook(p, api, proc_info=DEAD)
+            out = self.run_hook(p, proc_info=DEAD)
             self.assertEqual(out, "")
             self.assertEqual(st.get_session("fresh1")["claude_pid"], 4242)
-            self.assertEqual([c[0] for c in api.calls],
-                             ["createForumTopic", "sendMessage", "editMessageText"])
+            self.assertEqual([i["kind"] for i in queued(st)], ["card", "card_edit"])
+            self.assertIsNone(queued(st, "card")[0]["topic_id"])
             card = [c for c in st._cards() if c["session_id"] == "fresh1"][0]
             self.assertEqual(card["outcome"], "answered at the terminal")
 
     def test_hook_emits_decision_json(self):
         with temp_data_dir():
             _, st, _ = setup()
-
-            class TapApi(FakeApi):
-                def call(self, method, **params):
-                    r = super().call(method, **params)
-                    if method == "sendMessage":
-                        for c in st.open_cards("s1"):
-                            st.write_claim(c["card_id"], {"action": "s0", "text": None})
-                    return r
             p = fixture("permission_bash.json")
-            api = TapApi(responses={"sendMessage": [{"message_id": 7}]})
-            out = self.run_hook(p, api)
-            self.assertEqual(json.loads(out), {"hookSpecificOutput": {
+            calls = []
+            with mock.patch.object(waiter, "MAIN_DEADLINE", 10):
+                t, box = run_hook_async(p, no_api(calls))
+                item = wait_for(lambda: queued(st, "card"))[0]
+                st.update_card(item["card_id"], message_id=7, chat_id=77)
+                st.write_claim(item["card_id"], {"action": "s0", "text": None})
+                t.join(5)
+            self.assertEqual(json.loads(box["out"]), {"hookSpecificOutput": {
                 "hookEventName": "PermissionRequest",
                 "decision": {"behavior": "allow",
                              "updatedPermissions": [p["permission_suggestions"][0]]}}})
-            self.assertEqual(api.calls[-1][0], "editMessageText")
+            self.assertEqual(edit_outcomes(st),
+                             [decisions.outcome_for({"action": "s0", "text": None})])
+            self.assertEqual(calls, [])
 
     def test_bad_payload_is_silent(self):
         with temp_data_dir():
-            setup()
-            api = sent_api()
-            out = self.run_hook(fixture("permission_bash.json", tool_name=None), api,
-                                proc_info=DEAD)
+            _, st, _ = setup()
+            out = self.run_hook(fixture("permission_bash.json", tool_name=None), proc_info=DEAD)
             self.assertEqual(out, "")
-            self.assertEqual(api.calls, [])
+            self.assertEqual(queued(st), [])
 
 
 class UpdateCardTests(unittest.TestCase):

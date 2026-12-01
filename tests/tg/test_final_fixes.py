@@ -51,7 +51,7 @@ class StateForTests(unittest.TestCase):
             env = {k: v for k, v in os.environ.items() if k != "CLAUDE_PROJECT_DIR"}
             seen = {}
 
-            def waiter_stub(p, proj, st, s, api, **kw):
+            def waiter_stub(p, proj, st, s, **kw):
                 seen["dir"] = st.dir
                 return ""
 

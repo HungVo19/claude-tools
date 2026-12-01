@@ -8,7 +8,7 @@ import unittest.mock
 
 import hook
 import monitor
-from bridge import cards, config, leader, outbox, paths, router, sender, state, waiter
+from bridge import cards, config, leader, outbox, paths, router, sender, state, topics, waiter
 from bridge.telegram_api import TelegramError
 from tests.tg.fakes import FakeApi, make_payload, temp_data_dir
 from tests.tg.test_router import DEAD, ME, add_session, msg, sent
@@ -31,7 +31,7 @@ def run(payload, api=None, proc=PROC):
     hook_api = FakeApi()
     out = hook.main(json.dumps(payload), {"CLAUDE_CONFIG_DIR": os.getcwd()},
                     api_factory=lambda token: hook_api, proc_info=proc)
-    if payload.get("hook_event_name") != "PermissionRequest" and hook_api.calls:
+    if hook_api.calls:
         raise AssertionError("the hook called Telegram: %r" % hook_api.calls)
     drain(api, payload.get("cwd"))
     return out, api
@@ -321,7 +321,7 @@ class TopicDeleteTests(unittest.TestCase):
         s = {"session_id": "x", "topic_id": 31, "cwd": "D:/a"}
         self.st.put_session(s)
         api = FakeApi(responses={"createForumTopic": [{"message_thread_id": 50}]})
-        self.assertEqual(hook.ensure_topic(self.st, self.project, s, api), 50)
+        self.assertEqual(topics.ensure_topic(self.st, self.project, s, api), 50)
 
     def test_already_gone_counts_as_done(self):
         sid, t0 = self.closed()
@@ -402,11 +402,10 @@ class FinishedRuleTests(unittest.TestCase):
         sid = self.session()
         run(make_payload("UserPromptSubmit", session_id=sid))
         self.st.update_session(sid, turn_started_at=time.time() - 5)
-        api = FakeApi(responses={"sendMessage": [{"message_id": 9}]})
         session = self.st.get_session(sid)
         session["claude_pid"], session["claude_start"] = DEAD
         payload = {"tool_name": "Bash", "tool_input": {"command": "ls"}, "session_id": sid}
-        waiter.handle_permission(payload, self.project, self.st, session, api,
+        waiter.handle_permission(payload, self.project, self.st, session,
                                  sleep=lambda s: None)
         self.assertTrue(self.st.get_session(sid)["turn_had_card"])
         api = stop(sid, FakeApi(responses={"sendMessage": [{"message_id": 555}]}))
@@ -553,10 +552,15 @@ class MuteTests(unittest.TestCase):
         self.command("/mute", thread=31)
         api = FakeApi(responses={"sendMessage": [{"message_id": 9}]})
         session = self.st.get_session(self.a)
-        session["claude_pid"], session["claude_start"] = DEAD
+        session["claude_start"] = None  # no liveness check: the waiter waits for the tap
+
+        def tick(_):  # the leader's sender runs, then the user taps Deny
+            drain(api)
+            for c in self.st.open_cards(self.a):
+                self.st.write_claim(c["card_id"], {"action": "d", "text": None})
         payload = {"tool_name": "Bash", "tool_input": {"command": "ls"}, "session_id": self.a}
-        waiter.handle_permission(payload, self.project, self.st, session, api,
-                                 sleep=lambda s: None)
+        out = waiter.handle_permission(payload, self.project, self.st, session, sleep=tick)
+        self.assertEqual(json.loads(out)["hookSpecificOutput"]["decision"]["behavior"], "deny")
         self.assertEqual(len(sent(api)), 1)
         self.assertEqual(sent(api)[0]["message_thread_id"], 31)
 
