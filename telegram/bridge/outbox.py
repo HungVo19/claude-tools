@@ -5,6 +5,7 @@ creation order. The rules below (`verdict`, `backoff`, `delayed_text`) are pure.
 """
 import itertools
 import os
+import random
 import time
 from datetime import datetime
 
@@ -29,7 +30,7 @@ def put(st, kind, session_id, **fields):
     try:
         d = _dir(st)
         d.mkdir(parents=True, exist_ok=True)
-        name = "%020d-%d-%d.json" % (time.time_ns(), os.getpid(), next(_counter))
+        name = "%020d-%010d-%010d.json" % (time.time_ns(), os.getpid(), next(_counter))
         item = dict(fields)
         item.update(kind=kind, session_id=session_id, created=time.time(),
                     attempts=0, next_try=0)
@@ -57,10 +58,23 @@ def save(st, name, item):
 
 
 def remove(st, name):
-    try:
-        os.remove(_dir(st) / name)
-    except OSError:
-        pass
+    """Delete one item. True once it is gone (or was already); False if the
+    delete keeps failing. Retried on PermissionError like `fsutil.replace`:
+    Windows refuses a delete while another handle has the file open."""
+    path = _dir(st) / name
+    for i in range(fsutil.REPLACE_TRIES):
+        try:
+            os.remove(path)
+            return True
+        except FileNotFoundError:
+            return True
+        except PermissionError:
+            if i == fsutil.REPLACE_TRIES - 1:
+                return False
+            time.sleep(random.uniform(0.01, 0.05))
+        except OSError:
+            return False
+    return False
 
 
 def has_for_session(st, sid):

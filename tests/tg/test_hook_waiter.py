@@ -371,8 +371,6 @@ class WaiterTests(unittest.TestCase):
     def test_main_deadline(self):
         self.assertEqual(waiter.MAIN_DEADLINE, 23 * 3600)
         self.assertEqual(waiter.SUBAGENT_DEADLINE, 600)
-        self.assertEqual(hook.MAIN_DEADLINE, 23 * 3600)
-        self.assertEqual(hook.SUBAGENT_DEADLINE, 600)
 
     def test_claim_loses_race_with_terminal_close(self):
         with temp_data_dir():

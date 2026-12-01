@@ -376,9 +376,15 @@ class ProjectState:
         self._move_files(self._glob("held/" + old, "*.txt"), self.dir / "held" / new)
         self._move_files(self._glob("inbox/" + old, "*.txt"), self.dir / "inbox" / new)
         for c in self._cards():
-            if c.get("session_id") == old and not self._closed(c["card_id"]):
-                c["session_id"] = new
-                fsutil.atomic_write_json(self.dir / "cards" / (c["card_id"] + ".json"), c)
+            cid = c["card_id"]
+            if c.get("session_id") != old or self._closed(cid):
+                continue
+            with self.locked("card-" + cid):
+                p = self.dir / "cards" / (cid + ".json")
+                cur = fsutil.read_json(p)
+                if isinstance(cur, dict) and cur.get("session_id") == old                         and not self._closed(cid):
+                    cur["session_id"] = new
+                    fsutil.atomic_write_json(p, cur)
         self.remove_session(old)
         # text a router stored for `old` while this ran (it checked the session
         # before we removed it) follows too; anything later becomes orphan text
@@ -431,11 +437,12 @@ class ProjectState:
         if _bad(card_id):
             return False
         p = self.dir / "cards" / (card_id + ".json")
-        c = fsutil.read_json(p)
-        if not isinstance(c, dict):
-            return False
-        c.update(fields)
-        fsutil.atomic_write_json(p, c)
+        with self.locked("card-" + card_id):
+            c = fsutil.read_json(p)
+            if not isinstance(c, dict):
+                return False
+            c.update(fields)
+            fsutil.atomic_write_json(p, c)
         return True
 
     def all_open_cards(self):
@@ -457,10 +464,11 @@ class ProjectState:
             return False
         if not fsutil.create_exclusive(self.dir / "closed" / card_id, b""):
             return False
-        c = self.get_card(card_id)
-        if c is not None:
-            c.update(status="closed", outcome=outcome)
-            fsutil.atomic_write_json(self.dir / "cards" / (card_id + ".json"), c)
+        with self.locked("card-" + card_id):  # the marker above decided the race
+            c = self.get_card(card_id)
+            if isinstance(c, dict):
+                c.update(status="closed", outcome=outcome)
+                fsutil.atomic_write_json(self.dir / "cards" / (card_id + ".json"), c)
         return True
 
     # answers

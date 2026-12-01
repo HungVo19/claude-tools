@@ -23,7 +23,7 @@ USAGE = """usage: tg <command>
   list     show linked projects
   remove   unlink this project
   test     send a test message to this project's chat
-  status   show, per project, the leader monitor, the outbox and the last send
+  status   show, per project, the leader monitor, the outbox, the last send and error
 """
 
 TESTED_VERSION = "2.1.332"  # the newest Claude Code version this bridge was tested with
@@ -273,8 +273,10 @@ LOG_TAIL = 64 * 1024
 
 
 def _last_send(project_id):
-    """The last `send <project id> ...` line of bridge.log (tail only), or None.
-    Printed after the timestamp and pid prefix; message text is never in it."""
+    """(last send line, last error line) for the project from the bridge.log tail;
+    either is None when the tail has none. The error line is the latest `send`
+    line whose outcome is not `ok` (retry, dropped:*, expired). Printed after the
+    timestamp and pid prefix; message text is never in them."""
     try:
         with open(paths.data_dir() / blog.LOG_NAME, "rb") as f:
             f.seek(0, 2)
@@ -282,14 +284,22 @@ def _last_send(project_id):
             f.seek(max(0, size - LOG_TAIL))
             tail = f.read().decode("utf-8", "replace")
     except OSError:
-        return None
+        return None, None
     marker = "send %s " % project_id
+    last = error = None
     for line in reversed(tail.splitlines()):
         m = re.match(r"^\S+ \S+ pid=\d+ (.*)$", line)
         body = m.group(1) if m else line
-        if body.startswith(marker):
-            return body.strip()
-    return None
+        if not body.startswith(marker):
+            continue
+        body = body.strip()
+        if last is None:
+            last = body
+        fields = body.split()  # send <project> <name> <kind> <sid> <outcome> ...
+        if len(fields) > 5 and fields[5] != "ok":
+            error = body
+            break
+    return last, error
 
 
 def _leader_state(st, now, waiting):
@@ -322,11 +332,12 @@ def cmd_status(out, now=None):
             box = "outbox %d waiting" % count
             if count and oldest is not None:
                 box += ", oldest %d min" % max(0, int((now - oldest) // 60))
-            last = _last_send(st.dir.name) or "none"
+            last, error = _last_send(st.dir.name)
         except Exception:
             print("%s: status unavailable" % p.name, file=out)
             continue
-        print("%s: leader %s, %s, last send: %s" % (p.name, leader, box, last), file=out)
+        print("%s: leader %s, %s, last send: %s, last error: %s"
+              % (p.name, leader, box, last or "none", error or "none"), file=out)
     return 0
 
 

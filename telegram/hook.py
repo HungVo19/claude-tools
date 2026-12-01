@@ -14,12 +14,10 @@ from pathlib import Path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 try:  # a broken or half-written install must still exit 0 silently
-    from bridge import (accounts, blog, cards, config, fsutil, outbox, paths,
-                        proc, state, topics, transcripts, waiter)
+    from bridge import (accounts, blog, cards, config, outbox, paths,
+                        proc, state, transcripts, waiter)
     from bridge.cards import input_hash
-    from bridge.waiter import MAIN_DEADLINE, SUBAGENT_DEADLINE  # noqa: F401
-    from bridge.topics import (RENAME_EVERY, TOPIC_NAME_MAX, label as _label,  # noqa: F401
-                               save as _save, topic_name)
+    from bridge.topics import RENAME_EVERY, label as _label, save as _save, topic_name
     _OK = True
 except BaseException:
     _OK = False

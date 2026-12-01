@@ -452,6 +452,100 @@ class DeliveryTests(unittest.TestCase):
         self.assertEqual(outbox.pending(self.st), [])  # a 400 is dropped, not resent
 
 
+class SenderFinalFixTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = self.enterContext(temp_data_dir())
+        self.st, self.project = setup_project()
+        self.now = time.time()
+        self.logged = []
+        self.enterContext(mock.patch.object(blog, "log", self.logged.append))
+        add_session(self.st, "s1", topic=31)
+
+    def flaky_remove(self, failures):
+        """outbox.remove that fails `failures` times (None: always), then works."""
+        real = outbox.remove
+        calls = []
+
+        def remove(st, name):
+            calls.append(name)
+            if failures is None or len(calls) <= failures:
+                return False
+            return real(st, name)
+        self.enterContext(mock.patch.object(outbox, "remove", remove))
+        return calls
+
+    def test_delete_fails_once_then_succeeds_sent_exactly_once(self):
+        st = self.st
+        outbox.put(st, "nudge", "s1", text="a", topic_id=31)
+        calls = self.flaky_remove(1)
+        api = FakeApi()
+        sender.run_once(st, self.project, api, self.now)
+        sender.run_once(st, self.project, api, self.now + 1)
+        sender.run_once(st, self.project, api, self.now + 2)
+        self.assertEqual(len(sends(api)), 1)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(outbox.pending(st), [])
+
+    def test_delete_keeps_failing_no_resend_and_loop_sleeps(self):
+        st = self.st
+        outbox.put(st, "nudge", "s1", text="a", topic_id=31)
+        calls = self.flaky_remove(None)
+        api = FakeApi()
+        results = [sender.run_once(st, self.project, api, self.now + i) for i in range(4)]
+        self.assertEqual(len(sends(api)), 1)
+        self.assertEqual(results, [0, 0, 0, 0])
+        self.assertEqual(len(calls), 4)  # the delete is retried every pass
+        failures = [l for l in self.logged if "could not delete" in l]
+        self.assertEqual(len(failures), 1)  # logged once
+
+    def test_undeleted_item_removed_later_without_resend(self):
+        st = self.st
+        outbox.put(st, "nudge", "s1", text="a", topic_id=31)
+        self.flaky_remove(None)
+        api = FakeApi()
+        sender.run_once(st, self.project, api, self.now)
+        self.enterContext(mock.patch.object(outbox, "remove", lambda st, name: True))
+        self.assertEqual(sender.run_once(st, self.project, api, self.now + 1), 0)
+        self.assertEqual(len(sends(api)), 1)
+
+    def test_unparsable_200_is_retried(self):
+        st, now = self.st, self.now
+        outbox.put(st, "nudge", "s1", text="a", topic_id=31)
+        api = FakeApi(fail_with=TelegramError("bad response", 200))
+        self.assertEqual(sender.run_once(st, self.project, api, now), 0)
+        (_, item), = outbox.pending(st)
+        self.assertEqual((item["attempts"], item["next_try"]), (1, now + 2))
+
+    def test_unauthorized_401_is_retried(self):
+        st, now = self.st, self.now
+        outbox.put(st, "nudge", "s1", text="a", topic_id=31)
+        api = FakeApi(fail_with=TelegramError("Unauthorized", 401))
+        self.assertEqual(sender.run_once(st, self.project, api, now), 0)
+        (_, item), = outbox.pending(st)
+        self.assertEqual((item["attempts"], item["next_try"]), (1, now + 2))
+        self.assertTrue(any(" retry " in l for l in self.logged))
+
+    def test_403_still_dropped(self):
+        st = self.st
+        outbox.put(st, "nudge", "s1", text="a", topic_id=31)
+        api = FakeApi(fail_with=TelegramError("Forbidden: bot was kicked", 403))
+        self.assertEqual(sender.run_once(st, self.project, api, self.now), 1)
+        self.assertEqual(outbox.pending(st), [])
+
+    def test_non_telegram_exception_retries_with_backoff_and_keeps_item(self):
+        st, now = self.st, self.now
+        name = outbox.put(st, "nudge", "s1", text="a", topic_id=31)
+        api = FakeApi(fail_with=ValueError("bug"))
+        self.assertEqual(sender.run_once(st, self.project, api, now), 0)
+        (n, item), = outbox.pending(st)
+        self.assertEqual(n, name)
+        self.assertEqual((item["attempts"], item["next_try"]), (1, now + 2))
+        self.assertTrue(any(" retry " in l and "ValueError" in l for l in self.logged))
+        self.assertEqual(sender.run_once(st, self.project, api, now + 3), 0)
+        (_, item), = outbox.pending(st)
+        self.assertEqual((item["attempts"], item["next_try"]), (2, now + 3 + 5))
+
+
 class SenderThreadTests(unittest.TestCase):
     def setUp(self):
         self.tmp = self.enterContext(temp_data_dir())

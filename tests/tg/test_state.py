@@ -1,4 +1,6 @@
+import json
 import os
+import threading
 import time
 import unittest
 from unittest import mock
@@ -340,6 +342,69 @@ class StateTests(unittest.TestCase):
             s.remove_session("a")
             self.assertFalse(s.has_session("a"))
             self.assertFalse(s.has_session("../a"))
+
+
+class CardLockTests(unittest.TestCase):
+    """Card read-modify-writes run under `locked("card-<id>")`: a second writer
+    that runs while the first sits between its read and its write must wait,
+    not be undone by the first one's stale copy."""
+
+    def setUp(self):
+        self.enterContext(temp_data_dir())
+        self.st = state.ProjectState("p")
+        self.cid = self.st.add_card({"session_id": "s1", "text": "t"})
+        self.path = self.st.dir / "cards" / (self.cid + ".json")
+
+    def raw(self):
+        return json.loads(self.path.read_text(encoding="utf-8"))
+
+    def interleave(self, first, second):
+        """Run first(); just before its card write, run second() in another thread
+        and give it 0.5 s (it finishes at once unless a lock holds it back)."""
+        real = state.fsutil.atomic_write_json
+        main = threading.get_ident()
+        other = []
+
+        def write(path, obj):
+            if threading.get_ident() == main and str(path) == str(self.path) and not other:
+                t = threading.Thread(target=second)
+                other.append(t)
+                t.start()
+                t.join(0.5)
+            return real(path, obj)
+        with mock.patch.object(state.fsutil, "atomic_write_json", write):
+            first()
+            other[0].join(5)
+        self.assertFalse(other[0].is_alive())
+
+    def test_update_card_and_close_card_keep_both_fields(self):
+        self.interleave(lambda: self.st.update_card(self.cid, message_id=9),
+                        lambda: self.st.close_card(self.cid, "allowed"))
+        c = self.raw()
+        self.assertEqual((c.get("message_id"), c.get("outcome")), (9, "allowed"))
+
+    def test_close_card_and_update_card_keep_both_fields(self):
+        self.interleave(lambda: self.st.close_card(self.cid, "denied"),
+                        lambda: self.st.update_card(self.cid, message_id=9))
+        c = self.raw()
+        self.assertEqual((c.get("message_id"), c.get("outcome")), (9, "denied"))
+
+    def test_migrate_and_update_card_keep_both_fields(self):
+        self.st.put_session(sess("s1"))
+        self.interleave(lambda: self.st.migrate_session("s1", "s2"),
+                        lambda: self.st.update_card(self.cid, message_id=9))
+        c = self.raw()
+        self.assertEqual((c.get("message_id"), c.get("session_id")), (9, "s2"))
+
+    def test_sequential_calls_keep_both_fields_either_order(self):
+        self.st.update_card(self.cid, message_id=9)
+        self.st.close_card(self.cid, "allowed")
+        self.assertEqual((self.raw()["message_id"], self.raw()["outcome"]), (9, "allowed"))
+        cid = self.st.add_card({"session_id": "s1"})
+        self.st.close_card(cid, "denied")
+        self.st.update_card(cid, message_id=4)
+        c = self.st.get_card(cid)
+        self.assertEqual((c["message_id"], c["outcome"]), (4, "denied"))
 
 
 if __name__ == "__main__":

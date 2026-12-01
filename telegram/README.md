@@ -46,7 +46,7 @@ New to this? [SETUP-GUIDE.md](SETUP-GUIDE.md) walks through it step by step, for
    Paste the token at the prompt. It isn't shown, and it is never taken from the command line.
 4. **Pair.** `tg add` prints a 6-digit code. Send it to your bot in Telegram (open the bot, press Start, send the code). You get "✅ Paired", and the project is linked. The first Telegram account you pair becomes the only one the bridge listens to.
 
-Other `tg` commands, run inside the project folder: `tg list` (linked projects), `tg test` (sends a test message), `tg remove` (unlinks the project). `tg status` shows, for every linked project, whether a session is leading the bot, how many messages wait in the outbox, and the last send from `bridge.log`.
+Other `tg` commands, run inside the project folder: `tg list` (linked projects), `tg test` (sends a test message), `tg remove` (unlinks the project). `tg status` shows, for every linked project, whether a session is leading the bot, how many messages wait in the outbox, and the last send and the last send error from `bridge.log`.
 
 ## Daily use
 
@@ -149,7 +149,7 @@ Your data (projects, tokens, state) stays in `~/.claude-tools/telegram-data/` un
   - Run `/hooks` in Claude Code and check the telegram hooks are listed (they point at `~/.claude-tools/telegram/hook.py`).
 - **"Another program is polling this bot" (409).** Two programs use the same bot token: another PC running this bridge, a webhook, or a different bot framework. Use one bot per PC and project, or stop the other program.
 - **Re-pair.** Run `tg add` again in the project folder with the same token. Only the Telegram account you paired first can pair: the bridge listens to that one account for all projects.
-- **Replies don't reach Claude, or cards don't arrive.** Run `tg status`: it shows whether a session is leading the bot and how many messages wait. Then look at `~/.claude-tools/telegram-data/bridge.log`. It is capped at 256 KB and never contains tokens. If `tg status` says "old code: restart that session", restart the open Claude Code sessions.
+- **Replies don't reach Claude, or cards don't arrive.** Run `tg status`: it shows whether a session is leading the bot, how many messages wait and the last send error. Then look at `~/.claude-tools/telegram-data/bridge.log`. It is capped at 256 KB and never contains tokens. If `tg status` says "old code: restart that session", restart the open Claude Code sessions.
 - **`tg test` says Claude Code is newer than the tested version.** The bridge relies on hook and plugin details that a Claude Code update can change. If something misbehaves after an update, check this file and the issues in the repo.
 - **`tg` not found.** Open a new terminal: the installer added `~/.claude-tools/bin` (Windows) or `~/.local/bin` to your PATH.
 
@@ -161,7 +161,7 @@ Unit tests (they never touch your real data or network):
 python -m unittest discover -s tests -t . -v
 ```
 
-To try the hook by hand, point it at a throwaway data folder with `CT_TELEGRAM_DATA`, so your real projects are left alone. With no project linked there, the hook does nothing and exits 0; link a test bot in that folder first (`tg add` with the same variable set) to see real messages.
+To try the hook by hand, point it at a throwaway data folder with `CT_TELEGRAM_DATA`, so your real projects are left alone. With no project linked there, the hook does nothing and exits 0; link a test bot in that folder first (`tg add` with the same variable set). The hook never talks to Telegram itself: it only queues messages in that project's outbox (`tg status` counts them). They go out while a Claude Code session started with the same `CT_TELEGRAM_DATA` is open in the project, because its monitor leads the bot and sends them. With no session open, send one pass by hand with the last command below (only then: a leading monitor would send the same items).
 
 ```sh
 export CT_TELEGRAM_DATA="$TEMP/ct-tg-test"     # PowerShell: $env:CT_TELEGRAM_DATA = "$env:TEMP\ct-tg-test"
@@ -170,7 +170,7 @@ H=~/.claude-tools/telegram/hook.py
 # a session starts: prints the SessionStart JSON with the secret
 echo '{"hook_event_name":"SessionStart","source":"startup","session_id":"test-1","cwd":"'"$PWD"'"}' | python "$H"
 
-# a turn ends (sends Finished when the turn qualifies)
+# a turn ends (queues Finished when the turn qualifies)
 echo '{"hook_event_name":"Stop","session_id":"test-1","cwd":"'"$PWD"'","last_assistant_message":"done"}' | python "$H"
 
 # Claude Code reports the session idle
@@ -178,6 +178,9 @@ echo '{"hook_event_name":"Notification","session_id":"test-1","cwd":"'"$PWD"'","
 
 # the session ends (its topic is closed by the next sweep)
 echo '{"hook_event_name":"SessionEnd","session_id":"test-1","cwd":"'"$PWD"'","reason":"logout"}' | python "$H"
+
+# no session open: send what is queued, one sender pass (prints how many items finished)
+python -c "import sys, time; sys.path.insert(0, sys.argv[1]); from bridge import config, sender, state, telegram_api; p = config.find_project('.'); print(sender.run_once(state.state_for(p), p, telegram_api.Api(p.bot_token), time.time()))" ~/.claude-tools/telegram
 ```
 
 The hook always exits 0 and prints nothing except the `SessionStart` JSON and a `PermissionRequest` decision.

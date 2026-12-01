@@ -18,6 +18,9 @@ MIGRATION_HOPS = 5          # /clear chains followed by resolve_session
 SEND_TICK = 0.5            # idle wait between passes (no busy loop)
 ERROR_MAX = 300             # characters of an error description kept in the log
 _THREAD_ERRORS = topics._TOPIC_GONE + ("topic_closed",)
+# (state dir, item name) finished (sent or dropped) whose delete failed: never
+# processed again, the delete is retried each pass (Windows sharing errors)
+_undeleted = set()
 
 
 class _Drop(Exception):
@@ -162,25 +165,54 @@ def _save(st, name, item):
         blog.log("sender: saving %s failed: %s" % (name, type(e).__name__))
 
 
+def _retryable(code):
+    """Transport-like failures worth a retry: no code (network), a non-error code
+    (an unparsable 200), 401 (a token fixed by re-pairing) or 5xx. The 24 h
+    expiry still drops the item in the end; other 4xx drop at once."""
+    if not isinstance(code, int) or isinstance(code, bool):
+        return True
+    return code < 400 or code == 401 or code >= 500
+
+
+def _finish(st, name):
+    """Delete a finished item. False (remembered in `_undeleted`, logged once)
+    when the delete failed, so the item is never sent again."""
+    if outbox.remove(st, name):
+        return True
+    key = (str(st.dir), name)
+    if key not in _undeleted:
+        _undeleted.add(key)
+        blog.log("sender: could not delete %s; it will not be sent again" % name)
+    return False
+
+
 def run_once(st, project, api, now, still_leader=lambda: True):
     """One pass over the outbox. Returns the number of items finished (sent or
-    dropped). Stops as soon as `still_leader()` is false."""
+    dropped) and deleted. Stops as soon as `still_leader()` is false."""
     if getattr(project, "chat_id", None) is None:
         return 0
     done = 0
     held = set()  # sessions with an item waiting or retried in this pass
-    for name, item in outbox.pending(st):
+    items = outbox.pending(st)
+    here = str(st.dir)
+    names = {n for n, _ in items}
+    for key in [k for k in list(_undeleted) if k[0] == here and k[1] not in names]:
+        _undeleted.discard(key)  # gone meanwhile
+    for name, item in items:
         if not still_leader():
             break
+        if (here, name) in _undeleted:
+            if outbox.remove(st, name):
+                _undeleted.discard((here, name))
+            continue
         if item is None:
             try:
                 age = time.time() - (st.dir / "outbox" / name).stat().st_mtime
             except OSError:
                 continue
             if age > UNREADABLE_AFTER:
-                outbox.remove(st, name)
+                done += _finish(st, name)
                 _log(st, name, None, "dropped:unreadable", 0, 0)
-                done += 1
             continue
         sid = item.get("session_id")
         if sid in held:
@@ -194,10 +226,9 @@ def run_once(st, project, api, now, still_leader=lambda: True):
             continue
         if v.startswith("drop:"):
             reason = v[5:]
-            outbox.remove(st, name)
+            done += _finish(st, name)
             _log(st, name, item, "expired" if reason == "expired" else "dropped:" + reason,
                  0, attempts)
-            done += 1
             continue
         attempt = attempts + 1
         t0 = time.monotonic()
@@ -213,7 +244,7 @@ def run_once(st, project, api, now, still_leader=lambda: True):
             if wait is not None:
                 item["next_try"] = now + max(wait, 0)
                 outcome = "retry"
-            elif code is None or (isinstance(code, int) and code >= 500):
+            elif _retryable(code):
                 item["attempts"] = attempt
                 item["next_try"] = now + outbox.backoff(attempt - 1)
                 outcome = "retry"
@@ -229,8 +260,7 @@ def run_once(st, project, api, now, still_leader=lambda: True):
             held.add(sid)
             _save(st, name, item)
         else:
-            outbox.remove(st, name)
-            done += 1
+            done += _finish(st, name)
         _log(st, name, item, outcome, ms, attempt, error)
     return done
 

@@ -1,4 +1,7 @@
+import itertools
+import os
 import unittest
+from unittest import mock
 
 from bridge import outbox, state
 from tests.tg.fakes import temp_data_dir
@@ -90,6 +93,43 @@ class OutboxTests(unittest.TestCase):
             count, oldest = outbox.stats(st)
             self.assertEqual(count, 1)
             self.assertAlmostEqual(oldest, p.stat().st_mtime, delta=1)
+
+
+class OutboxFinalFixTests(unittest.TestCase):
+    def test_names_sort_in_creation_order_across_counter_widths(self):
+        with temp_data_dir():
+            st = state.ProjectState("p1")
+            with mock.patch.object(outbox, "_counter", itertools.count(9)),                     mock.patch.object(outbox.time, "time_ns", return_value=5):
+                a = outbox.put(st, "finished", "s1", text="nine")
+                b = outbox.put(st, "finished", "s1", text="ten")
+            self.assertLess(a, b)
+            self.assertEqual(len(a), len(b))
+            self.assertEqual([n for n, _ in outbox.pending(st)], [a, b])
+
+    def test_remove_retries_a_sharing_error_and_reports(self):
+        with temp_data_dir():
+            st = state.ProjectState("p1")
+            name = outbox.put(st, "finished", "s1", text="x")
+            real = os.remove
+            fails = [PermissionError(13, "in use")]
+
+            def flaky(path):
+                if fails:
+                    raise fails.pop()
+                real(path)
+            with mock.patch.object(outbox.os, "remove", flaky),                     mock.patch.object(outbox.time, "sleep"):
+                self.assertTrue(outbox.remove(st, name))
+            self.assertEqual(outbox.pending(st), [])
+            self.assertTrue(outbox.remove(st, name))  # already gone counts as removed
+
+    def test_remove_returns_false_when_it_keeps_failing(self):
+        with temp_data_dir():
+            st = state.ProjectState("p1")
+            name = outbox.put(st, "finished", "s1", text="x")
+            with mock.patch.object(outbox.os, "remove",
+                                   side_effect=PermissionError(13, "in use")),                     mock.patch.object(outbox.time, "sleep"):
+                self.assertFalse(outbox.remove(st, name))
+            self.assertEqual(len(outbox.pending(st)), 1)
 
 
 if __name__ == "__main__":

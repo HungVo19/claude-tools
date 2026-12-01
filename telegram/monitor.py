@@ -28,7 +28,7 @@ if __name__ == "__main__":  # stderr may be shown to the user: silence it before
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 try:  # a broken or half-written install must still exit 0 silently
-    from bridge import blog, config, paths, proc, state
+    from bridge import blog, config, proc, state
     from bridge.leader import BotWorker
     _OK = True
 except BaseException:

@@ -326,7 +326,7 @@ class StatusCommand(Base):
         text = self.status()
         self.assertIn("proj: leader none", text)
         self.assertIn("outbox 0 waiting", text)
-        self.assertIn("last send: none", text)
+        self.assertIn("last send: none, last error: none", text)
         self.assertNotIn(TOKEN, text)
 
     @unittest.skipUnless(proc.start_time(os.getpid()) is not None, "needs process info (Windows)")
@@ -366,8 +366,33 @@ class StatusCommand(Base):
             "2026-12-01 10:00:02 pid=7 send %s c.json nudge abcd1234 retry 9ms attempt=2 boom\n"
             "2026-12-01 10:00:03 pid=7 something else\n" % (pid, pid), encoding="utf-8")
         text = self.status()
-        self.assertIn("last send: send %s c.json nudge abcd1234 retry 9ms attempt=2 boom" % pid, text)
+        self.assertIn("last send: send %s c.json nudge abcd1234 retry 9ms attempt=2 boom, "
+                      "last error: send %s c.json nudge abcd1234 retry 9ms attempt=2 boom"
+                      % (pid, pid), text)
         self.assertNotIn("a.json", text)
+
+    def test_status_last_error_is_latest_not_ok_line(self):
+        log = paths.data_dir() / "bridge.log"
+        pid = self.st.dir.name
+        log.write_text(
+            "2026-12-01 10:00:00 pid=7 send %s a.json card abcd1234 retry 5ms attempt=1 net\n"
+            "2026-12-01 10:00:01 pid=7 send %s b.json finished abcd1234 dropped:error 5ms"
+            " attempt=1 Bad Request: chat not found\n"
+            "2026-12-01 10:00:02 pid=7 send other-id x.json nudge abcd1234 expired 0ms attempt=0\n"
+            "2026-12-01 10:00:03 pid=7 send %s c.json nudge abcd1234 ok 9ms attempt=1\n"
+            % (pid, pid, pid), encoding="utf-8")
+        text = self.status()
+        self.assertIn("last send: send %s c.json nudge abcd1234 ok 9ms attempt=1, "
+                      "last error: send %s b.json finished abcd1234 dropped:error 5ms attempt=1"
+                      " Bad Request: chat not found" % (pid, pid), text)
+        self.assertNotIn("x.json", text)
+
+    def test_status_ok_only_log_has_no_last_error(self):
+        log = paths.data_dir() / "bridge.log"
+        pid = self.st.dir.name
+        log.write_text("2026-12-01 10:00:03 pid=7 send %s c.json nudge abcd1234 ok 9ms"
+                       " attempt=1\n" % pid, encoding="utf-8")
+        self.assertIn("attempt=1, last error: none", self.status())
 
     def test_status_dispatch_and_usage(self):
         self.assertEqual(self.run_main(["status"]), 0)
