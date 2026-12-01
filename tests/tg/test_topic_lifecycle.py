@@ -404,6 +404,29 @@ class FinishedRuleTests(unittest.TestCase):
         self.assertEqual(len(self.finished(stop_from_telegram(self.st, sid))), 1)
         self.assertEqual(stop(sid).calls, [])  # the next turn is the terminal's again
 
+    def test_first_quiet_turn_creates_the_topic_silently(self):
+        self.project, self.st = setup_project()
+        sid = start(self.st)  # no topic yet
+        api = stop(sid, FakeApi(responses={"createForumTopic": [{"message_thread_id": 44}]}))
+        self.assertEqual(methods(api), ["createForumTopic"])  # no message in it
+        self.assertEqual(self.st.get_session(sid)["topic_id"], 44)
+        self.assertEqual(methods(stop(sid)), [])  # made once
+
+    def test_muted_session_still_gets_its_topic(self):
+        self.project, self.st = setup_project()
+        sid = start(self.st)
+        self.st.update_session(sid, muted=True)
+        api = stop(sid, FakeApi(responses={"createForumTopic": [{"message_thread_id": 45}]}))
+        self.assertEqual(methods(api), ["createForumTopic"])
+
+    def test_session_start_creates_no_topic(self):
+        self.project, self.st = setup_project()
+        api = FakeApi()
+        p = make_payload("SessionStart", source="startup")
+        run(p, api)
+        self.assertEqual(api.calls, [])
+        self.assertIsNone(self.st.get_session(p["session_id"]).get("topic_id"))
+
     def test_quiet_turn_writes_no_msgmap(self):
         sid = self.session()
         stop(sid, FakeApi(responses={"sendMessage": [{"message_id": 556}]}))

@@ -473,8 +473,11 @@ def _notify(st, project, p, sid, env, proc_pair, cur_id, api_factory, t0):
         def work():
             if finished:
                 _send_finished(st, project, s, api, text, markup)
-            elif s.get("topic_id") is not None and (s.get("reopen") or st.topic_closed(s["topic_id"])):
-                _topic(st, project, s, api)  # a live session's topic must not stay closed
+            else:
+                # Silent, even when muted: a session that has done a turn gets its
+                # topic (so the phone can reach it), and a closed one is reopened.
+                # No network call when the topic is already there and open.
+                _topic(st, project, s, api)
             _rename(st, project, s, api, now)  # silent, so even when quiet or muted
         _network(work, deadline)
     else:
