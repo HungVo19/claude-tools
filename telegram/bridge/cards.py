@@ -208,8 +208,20 @@ def plan_card(card_id, payload, label=""):
 
 
 def finished_text(label, last_message, card_id=None):
-    text, cut = _compose("✅ Finished — %s\n\n" % _clean(label)[:200], last_message)
-    markup = None
-    if cut and card_id:
-        markup = {"inline_keyboard": [_btn(card_id, "Show more", "m")]}
+    text, markup, _ = finished_parts(label, last_message, card_id)
     return text, markup
+
+
+def finished_parts(label, last_message, ref=None):
+    """(text, markup, rest): the "Finished" message, and the redacted part of
+    the reply it had no room for ("" when it all fits). The "Show more" button
+    is added only when there is a rest and a `ref` to keep it under."""
+    prefix = _clean("✅ Finished — %s\n\n" % _clean(label)[:200])
+    text, cut = _compose(prefix, last_message)
+    rest = ""
+    if cut:
+        full = redact(_clean(last_message)[:REDACT_INPUT_MAX])
+        shown = text[len(prefix):-1]  # the body, without its "…"
+        rest = full[len(shown):]
+    markup = {"inline_keyboard": [_btn(ref, "Show more", "m")]} if rest and ref else None
+    return text, markup, rest

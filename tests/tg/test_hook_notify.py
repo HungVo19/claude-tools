@@ -5,7 +5,7 @@ import unittest
 import unittest.mock
 
 import hook
-from bridge import config, paths, state
+from bridge import cards, config, paths, state
 from bridge.telegram_api import TelegramError
 from tests.tg.fakes import FakeApi, make_payload, temp_data_dir
 
@@ -192,6 +192,36 @@ class HookTests(_AlwaysFinished):
             self.assertEqual(api.calls[1][1]["chat_id"], 77)
             self.assertIn("all done", api.calls[1][1]["text"])
             self.assertEqual(st.get_session(p["session_id"])["topic_id"], 31)
+
+    def test_long_finished_gets_show_more_with_the_rest(self):
+        with temp_data_dir():
+            st = setup_project()
+            p = make_payload("SessionStart", source="startup")
+            run(p)
+            body = "a" * 3000 + "MIDDLE" + "b" * 3000 + " token=hunter2 END"
+            api = FakeApi(responses={"createForumTopic": [{"message_thread_id": 31}]})
+            run(make_payload("Stop", session_id=p["session_id"],
+                             last_assistant_message=body), api)
+            params = [c[1] for c in api.calls if c[0] == "sendMessage"][0]
+            key, action = cards.decode_cb(
+                params["reply_markup"]["inline_keyboard"][0][0]["callback_data"])
+            self.assertEqual(action, "m")
+            rest = st.get_record("refs", key)["text"]
+            self.assertEqual(params["text"].split("\n\n", 1)[1][:-1] + rest,
+                             cards.redact(body))
+            self.assertTrue(rest.endswith("END"))
+            self.assertNotIn("hunter2", rest)
+
+    def test_short_finished_has_no_button(self):
+        with temp_data_dir():
+            st = setup_project()
+            p = make_payload("SessionStart", source="startup")
+            run(p)
+            api = FakeApi(responses={"createForumTopic": [{"message_thread_id": 31}]})
+            run(make_payload("Stop", session_id=p["session_id"],
+                             last_assistant_message="all done"), api)
+            params = [c[1] for c in api.calls if c[0] == "sendMessage"][0]
+            self.assertIsNone(params.get("reply_markup"))
 
     def test_stop_records_finished_message_for_replies(self):
         with temp_data_dir():

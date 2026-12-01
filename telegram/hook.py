@@ -462,7 +462,11 @@ def _notify(st, project, p, sid, env, proc_pair, cur_id, api_factory, t0):
             fields["transcript_path"] = tpath
         _save(st, s, **fields)  # the turn is over
         last = p.get("last_assistant_message")
-        text, markup = cards.finished_text(_label(s), last if isinstance(last, str) else "")
+        ref = secrets.token_hex(6)
+        text, markup, rest = cards.finished_parts(_label(s), last if isinstance(last, str) else "",
+                                                  ref)
+        if finished and rest:  # the rest, for its "Show more" button (pruned after a day)
+            st.put_record("refs", ref, {"type": "more", "text": rest})
     deadline = t0 + BUDGET
     api = _Budgeted(api_factory(project.bot_token), deadline)
     if event == "Stop":

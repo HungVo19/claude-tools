@@ -296,6 +296,30 @@ class CallbackTests(unittest.TestCase):
             self.assertIsNone(st.read_claim(cid))
 
 
+    def test_finished_show_more_sends_the_rest(self):
+        with temp_data_dir():
+            project, cfg, st = setup()
+            rest = "r" * 5000 + "TAIL"
+            st.put_record("refs", "0123456789ab", {"type": "more", "text": rest})
+            api = FakeApi()
+            router.route(st, project, cfg, cb(1, "0123456789ab:m", thread=31), api)
+            chunks = sent(api)
+            self.assertEqual("".join(c["text"] for c in chunks), rest)
+            self.assertTrue(all(c["message_thread_id"] == 31 for c in chunks))
+            api = FakeApi()  # a second tap works too
+            router.route(st, project, cfg, cb(2, "0123456789ab:m", thread=31), api)
+            self.assertEqual(len(sent(api)), 2)
+
+    def test_finished_show_more_expired(self):
+        with temp_data_dir():
+            project, cfg, st = setup()
+            api = FakeApi()
+            router.route(st, project, cfg, cb(1, "0123456789ab:m"), api)
+            self.assertEqual(sent(api), [])
+            answers = [c[1] for c in api.calls if c[0] == "answerCallbackQuery"]
+            self.assertEqual(answers[0].get("text"), "Expired")
+
+
 class TextTests(unittest.TestCase):
     def test_text_in_topic_delivered(self):
         with temp_data_dir():

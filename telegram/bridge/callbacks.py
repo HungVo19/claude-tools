@@ -57,7 +57,7 @@ def _dispatch(st, project, cq, answer, api):
     ref = st.get_record("refs", key)
     if ref is not None:
         _ref(st, project, key, ref, action, m, answer, api)
-    elif action == "x" or _PICK.fullmatch(action) or _NEW.fullmatch(action):
+    elif action in ("x", "m") or _PICK.fullmatch(action) or _NEW.fullmatch(action):
         answer("Expired")
     else:
         answer(CLOSED)
@@ -193,7 +193,11 @@ def _full_text(card):
 
 
 def _show_more(card, m, api):
-    rest = cards.redact(cards._clean(_full_text(card))[:cards.REDACT_INPUT_MAX])
+    _send_chunks(cards.redact(cards._clean(_full_text(card))[:cards.REDACT_INPUT_MAX]), m, api)
+
+
+def _send_chunks(rest, m, api):
+    """Sends already redacted text as up to MAX_CHUNKS messages in m's chat and topic."""
     chat, thread = router._d(m.get("chat")).get("id"), router._int(m.get("message_thread_id"))
     for i in range(MAX_CHUNKS):
         if not rest:
@@ -210,6 +214,13 @@ def _show_more(card, m, api):
 def _ref(st, project, key, ref, action, m, answer, api):
     kind, uid, text = ref.get("type"), router._int(ref.get("update_id")), ref.get("text")
     chat, mid = router._d(m.get("chat")).get("id"), m.get("message_id")
+    if kind == "more":  # a long "Finished" message's rest (stored redacted)
+        if action != "m" or not isinstance(text, str):
+            answer(NOT_AVAILABLE)
+            return
+        answer()
+        _send_chunks(text, m, api)
+        return
     if kind in ("continue", "resume"):
         from . import commands
         res = commands.conversation_tap(st, project, key, ref, action)
