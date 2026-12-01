@@ -22,7 +22,8 @@ WEEK = 7 * DAY
 STALE_CLAIM = 30  # a monitor prints a claimed text within milliseconds
 LEFTOVER_AFTER = 30  # a /clear migration moves its text well within this
 LEFTOVER_PER_SWEEP = 50
-RECORDS = ("replies", "partial", "refs", "msgmap", "resuming")  # small keyed records kept by the router
+RECORDS = ("replies", "partial", "refs", "msgmap", "resuming",  # small keyed records kept by the router
+           "migrated")  # migrated/<old id>: the id /clear moved a session to (read by the sender)
 
 
 def _uname(update_id, ext):
@@ -368,6 +369,10 @@ class ProjectState:
         merged["topic_id"] = n["topic_id"] if n.get("topic_id") is not None else o.get("topic_id")
         merged.update(overrides)
         self.put_session(merged)
+        try:  # lets the sender find the new id for items queued under the old one
+            self.put_record("migrated", old, {"session_id": new, "at": time.time()})
+        except Exception:
+            pass
         self._move_files(self._glob("held/" + old, "*.txt"), self.dir / "held" / new)
         self._move_files(self._glob("inbox/" + old, "*.txt"), self.dir / "inbox" / new)
         for c in self._cards():
@@ -379,6 +384,12 @@ class ProjectState:
         # before we removed it) follows too; anything later becomes orphan text
         self._move_files(self._glob("held/" + old, "*.txt"), self.dir / "held" / new)
         self._move_files(self._glob("inbox/" + old, "*.txt"), self.dir / "inbox" / new)
+
+    def migrated_to(self, old):
+        """The id /clear moved session `old` to, or None (records age out after a day)."""
+        rec = self.get_record("migrated", old)
+        new = rec.get("session_id") if rec else None
+        return new if isinstance(new, str) and new and not _bad(new) else None
 
     # cards
     def _closed(self, card_id):
@@ -755,7 +766,8 @@ class ProjectState:
             p = self.dir / "cards" / (c["card_id"] + ".json")
             if c.get("status") == "closed" and _mtime(p) < cutoff:
                 _unlink(p)
-        ages = [(sub, cutoff) for sub in ("seen", "orphan", "closed", "replies", "partial", "refs")]
+        ages = [(sub, cutoff) for sub in ("seen", "orphan", "closed", "replies", "partial", "refs",
+                                             "migrated")]
         # an answered card's claim, once its card is gone (the card goes after a day)
         ages.append(("claimed", now - 2 * DAY))
         ages.append(("msgmap", now - WEEK))

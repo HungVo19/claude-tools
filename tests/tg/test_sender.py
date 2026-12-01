@@ -1,0 +1,316 @@
+import os
+import time
+import unittest
+from unittest import mock
+
+from bridge import blog, config, outbox, paths, sender, state
+from bridge.telegram_api import TelegramError
+from tests.tg.fakes import FakeApi, temp_data_dir
+
+
+def setup_project(chat_id=77):
+    cwd = os.getcwd()
+    root = paths.project_root(cwd)
+    project = config.Project(root, "p", "123:TOK", chat_id)
+    config.save(config.Config(5, {root: project}))
+    return state.ProjectState(paths.project_id(root)), project
+
+
+def add_session(st, sid, topic=None, **kw):
+    d = {"session_id": sid, "claude_pid": 1, "claude_start": 10, "topic_id": topic,
+         "cwd": os.getcwd(), "transcript_path": ""}
+    d.update(kw)
+    st.put_session(d)
+    return d
+
+
+def sends(api):
+    return [p for m, p in api.calls if m == "sendMessage"]
+
+
+class SenderTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = self.enterContext(temp_data_dir())
+        self.st, self.project = setup_project()
+        self.now = time.time()
+        self.logged = []
+        self.enterContext(mock.patch.object(blog, "log", self.logged.append))
+
+    def test_finished_sent_into_topic_and_recorded(self):
+        st, sid = self.st, "s1"
+        add_session(st, sid, topic=31)
+        outbox.put(st, "finished", sid, text="all done", topic_id=31)
+        api = FakeApi(responses={"sendMessage": [{"message_id": 556}]})
+        self.assertEqual(sender.run_once(st, self.project, api, self.now), 1)
+        self.assertEqual(api.calls[0][0], "sendMessage")
+        self.assertEqual(api.calls[0][1]["message_thread_id"], 31)
+        self.assertEqual(api.calls[0][1]["text"], "all done")
+        self.assertEqual(st.get_record("msgmap", "556"), {"session_id": sid})
+        self.assertEqual(outbox.pending(st), [])
+        line, = [l for l in self.logged if l.startswith("send ")]
+        self.assertIn(" finished s1 ok ", line)
+        self.assertIn("attempt=1", line)
+        self.assertNotIn("all done", line)
+
+    def test_network_error_keeps_item_with_backoff(self):
+        st, now = self.st, self.now
+        add_session(st, "s1", topic=31)
+        outbox.put(st, "finished", "s1", text="x", topic_id=31)
+        api = FakeApi(fail_with=TelegramError("net"))
+        self.assertEqual(sender.run_once(st, self.project, api, now), 0)
+        (_, item), = outbox.pending(st)
+        self.assertEqual((item["attempts"], item["next_try"]), (1, now + 2))
+
+    def test_server_error_retried_and_429_waits(self):
+        st, now = self.st, self.now
+        add_session(st, "s1", topic=31)
+        add_session(st, "s2", topic=32)
+        outbox.put(st, "nudge", "s1", text="a", topic_id=31)
+        outbox.put(st, "nudge", "s2", text="b", topic_id=32)
+        api = FakeApi(responses={"sendMessage": [
+            TelegramError("Bad Gateway", 502),
+            TelegramError("Too Many Requests", 429, retry_after=7)]})
+        self.assertEqual(sender.run_once(st, self.project, api, now), 0)
+        (_, a), (_, b) = outbox.pending(st)
+        self.assertEqual((a["attempts"], a["next_try"]), (1, now + 2))
+        self.assertEqual((b["attempts"], b["next_try"]), (0, now + 7))
+
+    def test_other_client_error_dropped(self):
+        st = self.st
+        add_session(st, "s1", topic=31)
+        outbox.put(st, "nudge", "s1", text="a", topic_id=31)
+        api = FakeApi(fail_with=TelegramError("Bad Request: chat not found", 400))
+        self.assertEqual(sender.run_once(st, self.project, api, self.now), 1)
+        self.assertEqual(outbox.pending(st), [])
+        self.assertTrue(any("dropped:" in l and "chat not found" in l for l in self.logged))
+
+    def test_retrying_item_holds_back_same_session_only(self):
+        st = self.st
+        add_session(st, "s1", topic=31)
+        add_session(st, "s2", topic=32)
+        outbox.put(st, "finished", "s1", text="one", topic_id=31)
+        outbox.put(st, "nudge", "s1", text="two", topic_id=31)
+        outbox.put(st, "finished", "s2", text="three", topic_id=32)
+        api = FakeApi(responses={"sendMessage": [TelegramError("net"), {"message_id": 5}]})
+        self.assertEqual(sender.run_once(st, self.project, api, self.now), 1)
+        self.assertEqual([(p["message_thread_id"], p["text"]) for p in sends(api)],
+                         [(31, "one"), (32, "three")])
+        left = outbox.pending(st)
+        self.assertEqual([(i["session_id"], i["kind"]) for _, i in left],
+                         [("s1", "finished"), ("s1", "nudge")])
+        self.assertEqual(left[1][1]["attempts"], 0)
+
+    def test_waiting_item_holds_back_same_session(self):
+        st = self.st
+        add_session(st, "s1", topic=31)
+        n = outbox.put(st, "finished", "s1", text="one", topic_id=31)
+        outbox.put(st, "nudge", "s1", text="two", topic_id=31)
+        item = outbox.pending(st)[0][1]
+        item["next_try"] = self.now + 60
+        outbox.save(st, n, item)
+        api = FakeApi()
+        self.assertEqual(sender.run_once(st, self.project, api, self.now), 0)
+        self.assertEqual(api.calls, [])
+        self.assertEqual(len(outbox.pending(st)), 2)
+
+    def test_closed_card_dropped_without_sending(self):
+        st = self.st
+        add_session(st, "s1", topic=31)
+        cid = st.add_card({"session_id": "s1", "text": "Allow Bash?"})
+        st.close_card(cid, "answered at the terminal")
+        outbox.put(st, "card", "s1", card_id=cid, text="Allow Bash?", topic_id=31)
+        api = FakeApi()
+        self.assertEqual(sender.run_once(st, self.project, api, self.now), 1)
+        self.assertEqual(api.calls, [])
+        self.assertEqual(outbox.pending(st), [])
+
+    def test_card_sent_and_recorded(self):
+        st = self.st
+        add_session(st, "s1", topic=31)
+        cid = st.add_card({"session_id": "s1"})
+        markup = {"inline_keyboard": [[{"text": "Allow", "callback_data": "a"}]]}
+        outbox.put(st, "card", "s1", card_id=cid, text="Allow Bash?", markup=markup,
+                   topic_id=31)
+        api = FakeApi(responses={"sendMessage": [{"message_id": 9}]})
+        self.assertEqual(sender.run_once(st, self.project, api, self.now), 1)
+        self.assertEqual(api.calls[0][1]["reply_markup"], markup)
+        card = st.get_card(cid)
+        self.assertEqual((card["message_id"], card["chat_id"], card["text"]),
+                         (9, 77, "Allow Bash?"))
+        self.assertEqual(len(api.calls), 1)
+
+    def test_card_closed_after_send_gets_edited(self):
+        st = self.st
+        add_session(st, "s1", topic=31)
+        cid = st.add_card({"session_id": "s1"})
+        outbox.put(st, "card", "s1", card_id=cid, text="Allow Bash?", topic_id=31)
+
+        class ClosingApi(FakeApi):
+            def call(self, method, **params):
+                res = super().call(method, **params)
+                if method == "sendMessage":
+                    st.close_card(cid, "answered at the terminal")
+                    return {"message_id": 9}
+                return res
+
+        api = ClosingApi()
+        self.assertEqual(sender.run_once(st, self.project, api, self.now), 1)
+        self.assertEqual([m for m, _ in api.calls], ["sendMessage", "editMessageText"])
+        edit = api.calls[1][1]
+        self.assertEqual((edit["chat_id"], edit["message_id"]), (77, 9))
+        self.assertIn("→ Answered at the terminal", edit["text"])
+        self.assertTrue(edit["text"].startswith("Allow Bash?"))
+        self.assertEqual(st.get_card(cid)["message_id"], 9)
+        self.assertEqual(outbox.pending(st), [])
+
+    def test_card_edit_without_message_id_dropped(self):
+        st = self.st
+        add_session(st, "s1", topic=31)
+        cid = st.add_card({"session_id": "s1", "text": "Allow?"})
+        st.close_card(cid, "allowed")
+        outbox.put(st, "card_edit", "s1", card_id=cid, outcome="allowed")
+        api = FakeApi()
+        self.assertEqual(sender.run_once(st, self.project, api, self.now), 1)
+        self.assertEqual(api.calls, [])
+        self.assertEqual(outbox.pending(st), [])
+        self.assertTrue(any("dropped:never_sent" in l for l in self.logged))
+
+    def test_card_edit_edits_and_not_modified_counts_as_success(self):
+        st = self.st
+        add_session(st, "s1", topic=31)
+        cid = st.add_card({"session_id": "s1"})
+        st.update_card(cid, message_id=9, chat_id=77, text="Allow?")
+        outbox.put(st, "card_edit", "s1", card_id=cid, outcome="allowed")
+        outbox.put(st, "card_edit", "s1", card_id=cid, outcome="allowed")
+        api = FakeApi(responses={"editMessageText": [
+            {}, TelegramError("Bad Request: message is not modified", 400)]})
+        self.assertEqual(sender.run_once(st, self.project, api, self.now), 2)
+        self.assertEqual(api.calls[0], ("editMessageText", {
+            "chat_id": 77, "message_id": 9, "text": "Allow?\n\n→ Allowed"}))
+        self.assertEqual(outbox.pending(st), [])
+
+    def test_gone_session_never_creates_topic(self):
+        st = self.st
+        outbox.put(st, "finished", "gone1", text="bye", topic_id=31)
+        api = FakeApi(responses={"sendMessage": [{"message_id": 12}]})
+        self.assertEqual(sender.run_once(st, self.project, api, self.now), 1)
+        self.assertEqual([m for m, _ in api.calls], ["sendMessage"])
+        self.assertEqual(api.calls[0][1]["message_thread_id"], 31)
+        self.assertIsNone(st.get_session("gone1"))
+        self.assertEqual(st.get_record("msgmap", "12"), {"session_id": "gone1"})
+
+    def test_gone_session_closed_topic_goes_to_general(self):
+        st = self.st
+        with mock.patch.object(st, "topic_closed", lambda t: t == 31):
+            outbox.put(st, "nudge", "gone1", text="still waiting", topic_id=31)
+            api = FakeApi()
+            self.assertEqual(sender.run_once(st, self.project, api, self.now), 1)
+        self.assertEqual([m for m, _ in api.calls], ["sendMessage"])
+        self.assertIsNone(api.calls[0][1]["message_thread_id"])
+
+    def test_gone_session_deleted_topic_goes_to_general(self):
+        st = self.st
+        outbox.put(st, "finished", "gone1", text="bye", topic_id=31)
+        api = FakeApi(responses={"sendMessage": [
+            TelegramError("Bad Request: message thread not found", 400), {"message_id": 3}]})
+        self.assertEqual(sender.run_once(st, self.project, api, self.now), 1)
+        self.assertEqual([m for m, _ in api.calls], ["sendMessage", "sendMessage"])
+        self.assertEqual(api.calls[0][1]["message_thread_id"], 31)
+        self.assertIsNone(api.calls[1][1]["message_thread_id"])
+        self.assertEqual(outbox.pending(st), [])
+        self.assertIsNone(st.get_session("gone1"))
+
+    def test_gone_session_topic_item_dropped(self):
+        st = self.st
+        outbox.put(st, "topic", "gone1", topic_id=31)
+        api = FakeApi()
+        self.assertEqual(sender.run_once(st, self.project, api, self.now), 1)
+        self.assertEqual(api.calls, [])
+        self.assertTrue(any("dropped:gone" in l for l in self.logged))
+
+    def test_topic_item_creates_topic_for_live_session(self):
+        st = self.st
+        add_session(st, "s1")
+        outbox.put(st, "topic", "s1", topic_id=None)
+        api = FakeApi(responses={"createForumTopic": [{"message_thread_id": 70}]})
+        self.assertEqual(sender.run_once(st, self.project, api, self.now), 1)
+        self.assertEqual(api.calls[0][0], "createForumTopic")
+        self.assertEqual(st.get_session("s1")["topic_id"], 70)
+
+    def test_cleared_session_uses_migrated_topic(self):
+        st = self.st
+        add_session(st, "old", topic=44)
+        st.migrate_session("old", "new")
+        outbox.put(st, "finished", "old", text="done", topic_id=44)
+        api = FakeApi(responses={"sendMessage": [{"message_id": 8}]})
+        self.assertEqual(sender.run_once(st, self.project, api, self.now), 1)
+        self.assertEqual(api.calls[0][0], "sendMessage")
+        self.assertEqual(api.calls[0][1]["message_thread_id"], 44)
+        self.assertIsNone(st.get_session("old"))
+        self.assertEqual(st.get_record("msgmap", "8"), {"session_id": "new"})
+
+    def test_resolve_session(self):
+        st = self.st
+        add_session(st, "a", topic=1)
+        self.assertEqual(sender.resolve_session(st, "a")["session_id"], "a")
+        st.migrate_session("a", "b")
+        st.migrate_session("b", "c")
+        self.assertEqual(sender.resolve_session(st, "a")["session_id"], "c")
+        self.assertIsNone(sender.resolve_session(st, "nobody"))
+
+    def test_finished_older_than_ten_minutes_marked_delayed(self):
+        st = self.st
+        add_session(st, "s1", topic=31)
+        outbox.put(st, "finished", "s1", text="all done", topic_id=31)
+        created = outbox.pending(st)[0][1]["created"]
+        api = FakeApi(responses={"sendMessage": [{"message_id": 1}]})
+        later = created + 700
+        self.assertEqual(sender.run_once(st, self.project, api, later), 1)
+        text = sends(api)[0]["text"]
+        first, rest = text.split("\n", 1)
+        self.assertTrue(first.startswith("(delayed, from "))
+        self.assertEqual(rest, "all done")
+
+    def test_expired_and_bad_items_dropped(self):
+        st = self.st
+        outbox.put(st, "finished", "s1", text="x")
+        outbox.put(st, "weird", "s1")
+        api = FakeApi()
+        self.assertEqual(sender.run_once(st, self.project, api, self.now + 90000), 2)
+        self.assertEqual(api.calls, [])
+        self.assertTrue(any(" expired " in l for l in self.logged))
+
+    def test_unreadable_item_removed_only_after_a_day(self):
+        st = self.st
+        d = st.dir / "outbox"
+        d.mkdir(parents=True, exist_ok=True)
+        bad = d / "00000000000000000001-1-0.json"
+        bad.write_text("{not json", encoding="utf-8")
+        self.assertEqual(sender.run_once(st, self.project, FakeApi(), self.now), 0)
+        self.assertTrue(bad.exists())
+        old = time.time() - 2 * 86400
+        os.utime(bad, (old, old))
+        self.assertEqual(sender.run_once(st, self.project, FakeApi(), self.now), 1)
+        self.assertFalse(bad.exists())
+
+    def test_no_chat_id_leaves_items(self):
+        st, project = setup_project(chat_id=None)
+        outbox.put(st, "nudge", "s1", text="a")
+        api = FakeApi()
+        self.assertEqual(sender.run_once(st, project, api, self.now), 0)
+        self.assertEqual(api.calls, [])
+        self.assertEqual(len(outbox.pending(st)), 1)
+
+    def test_stops_when_no_longer_leader(self):
+        st = self.st
+        add_session(st, "s1", topic=31)
+        outbox.put(st, "nudge", "s1", text="a", topic_id=31)
+        api = FakeApi()
+        self.assertEqual(sender.run_once(st, self.project, api, self.now,
+                                         still_leader=lambda: False), 0)
+        self.assertEqual(api.calls, [])
+        self.assertEqual(len(outbox.pending(st)), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

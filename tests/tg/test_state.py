@@ -92,6 +92,21 @@ class StateTests(unittest.TestCase):
             self.assertEqual(s.take_inbox("old"), [])
             self.assertEqual(s.take_inbox("new"), ["waiting text"])
 
+    def test_migrated_to_after_migrate_session(self):
+        with temp_data_dir():
+            s = state.ProjectState("p")
+            self.assertIsNone(s.migrated_to("old"))
+            s.put_session(sess("old", topic=7))
+            s.migrate_session("old", "new")
+            self.assertEqual(s.migrated_to("old"), "new")
+            self.assertIsNone(s.migrated_to("new"))
+            s.migrate_session("gone", "other")  # nothing moved: no record
+            self.assertIsNone(s.migrated_to("gone"))
+            old = time.time() - 2 * 86400
+            os.utime(s.dir / "migrated" / "old.json", (old, old))
+            s.prune(time.time())
+            self.assertIsNone(s.migrated_to("old"))
+
     def test_session_by_proc_matches_pid_and_start(self):
         with temp_data_dir():
             s = state.ProjectState("p")
