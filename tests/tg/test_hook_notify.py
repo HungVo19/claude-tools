@@ -416,7 +416,25 @@ class ReviewFixTests(_AlwaysFinished):
             out, _ = run(make_payload("Stop", session_id=p["session_id"],
                                       last_assistant_message="x"), SlowApi())
             self.assertEqual(out, "")
-            self.assertLess(time.time() - t, 2.0)
+            self.assertLess(time.time() - t, hook.BUDGET + 0.5)
+            self.assertLess(hook.BUDGET, 10)  # well inside the 15 s hook timeout
+
+    def test_slow_round_trip_still_delivers_finished(self):
+        # A cold HTTPS call to api.telegram.org takes ~1 s from some networks; a
+        # 1.7 s budget dropped the reply after a 5-minute Telegram-started turn.
+        class SlowSend(FakeApi):
+            def call(self, method, **params):
+                if method == "sendMessage":
+                    time.sleep(2.0)  # local work before it plus one cold round trip
+                return super().call(method, **params)
+        with temp_data_dir():
+            st = setup_project()
+            p = make_payload("SessionStart")
+            run(p)
+            st.update_session(p["session_id"], topic_id=31)
+            api = SlowSend(responses={"sendMessage": [{"message_id": 556}]})
+            run(make_payload("Stop", session_id=p["session_id"], last_assistant_message="x"), api)
+            self.assertEqual(st.get_record("msgmap", "556"), {"session_id": p["session_id"]})
 
     def test_transport_failure_on_topic_skips_send(self):
         with temp_data_dir():

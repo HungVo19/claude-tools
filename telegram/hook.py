@@ -33,8 +33,12 @@ NUDGE_INTERVAL = 1800
 FINISHED_MIN_SECONDS = 60  # a shorter turn sends no "Finished"; projects.json may override
 RENAME_EVERY = 180  # at most one topic rename per this many seconds
 TOPIC_NAME_MAX = 128  # Telegram's limit, in UTF-16 units
-BUDGET = 1.7  # total seconds one invocation may spend on the network
-CALL_TIMEOUT = 1.5
+# Total seconds one invocation may spend on the network, counted from the hook's
+# start. A cold HTTPS call to api.telegram.org takes ~1 s from some networks, and
+# a lost topic costs three calls; 1.7 s silently dropped "Finished" replies. Still
+# well inside the 15 s hook timeout.
+BUDGET = 6.0
+CALL_TIMEOUT = 5.0
 FALLBACK_TIMEOUT = 4  # socket timeout of the hook's own poller for ordinary calls
 FALLBACK_SLACK = 3  # and the extra on top of getUpdates' long-poll timeout
 SID_RE = re.compile(r"^[A-Za-z0-9_-]{1,100}$")
