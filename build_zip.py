@@ -4,6 +4,7 @@
     python build_zip.py [--out PATH] [--root DIR]
 """
 import argparse
+import subprocess
 import zipfile
 from fnmatch import fnmatch
 from pathlib import Path
@@ -13,15 +14,29 @@ SKIP_DIRS = {".git", "dist", "__pycache__", "telegram-data"}
 SKIP_NAMES = {"usage-cache.json", "projects.json", "backup.json", ".credentials.json", "CLAUDE.local.md"}
 
 
+def _candidates(root):
+    """In a git checkout, the files git would commit (tracked or new, never
+    .gitignored); elsewhere, or when git is missing, every file under root."""
+    try:
+        r = subprocess.run(["git", "-C", str(root), "ls-files", "-z", "--cached", "--others",
+                            "--exclude-standard"], capture_output=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        r = None
+    if r is not None and r.returncode == 0:  # not a checkout: git exits 128
+        names = {n for n in r.stdout.decode("utf-8", "replace").split("\0") if n}
+        return sorted(p for p in (root / n for n in names) if p.is_file())
+    return sorted(p for p in root.rglob("*") if p.is_file())
+
+
 def build(out=None, root=None):
     """Zip `root` (default: this repo) into `out` (default: <root>/dist/claude-tools.zip)."""
     root = Path(root or REPO).resolve()
     out = Path(out) if out else root / "dist" / "claude-tools.zip"
     out.parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
-        for path in sorted(root.rglob("*")):
+        for path in _candidates(root):
             rel = path.relative_to(root)
-            if path.is_dir() or SKIP_DIRS & set(rel.parts) or path.name in SKIP_NAMES \
+            if SKIP_DIRS & set(rel.parts) or path.name in SKIP_NAMES \
                     or path.suffix in {".bak", ".tmp"} or fnmatch(path.name, "*.env"):
                 continue
             info = zipfile.ZipInfo.from_file(path, Path("claude-tools") / rel)

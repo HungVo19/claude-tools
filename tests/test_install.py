@@ -656,6 +656,33 @@ class SidAndZipTest(unittest.TestCase):
             names = zipfile.ZipFile(out).namelist()
         self.assertEqual(sorted(names), ["claude-tools/install.py", "claude-tools/telegram/tg.py"])
 
+    def test_zip_in_a_git_checkout_leaves_out_ignored_files(self):
+        import importlib
+        import shutil
+        import subprocess
+        import zipfile
+        if not shutil.which("git"):
+            self.skipTest("git is not installed")
+        build_zip = importlib.import_module("build_zip")
+        with tempfile.TemporaryDirectory() as td:
+            root, out = Path(td) / "repo", Path(td) / "out" / "x.zip"
+            (root / "telegram" / "reference").mkdir(parents=True)
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            (root / ".gitignore").write_text("telegram/reference/\n", encoding="utf-8")
+            (root / "install.py").write_text("# i", encoding="utf-8")
+            (root / "gone.py").write_text("# g", encoding="utf-8")
+            (root / "telegram" / "reference" / "private.py").write_text("# p", encoding="utf-8")
+            (root / "telegram" / "bot.env").write_text("X=1", encoding="utf-8")
+            subprocess.run(["git", "-C", str(root), "add", "-f", ".gitignore", "install.py",
+                            "gone.py", "telegram/bot.env"], check=True)
+            (root / "gone.py").unlink()  # tracked but deleted: skipped
+            (root / "telegram" / "new.py").write_text("# n", encoding="utf-8")  # not yet added
+            with __import__("contextlib").redirect_stdout(__import__("io").StringIO()):
+                build_zip.build(out=out, root=root)
+            names = zipfile.ZipFile(out).namelist()
+        self.assertEqual(sorted(names), ["claude-tools/.gitignore", "claude-tools/install.py",
+                                         "claude-tools/telegram/new.py"])
+
 
 if __name__ == "__main__":
     unittest.main()
