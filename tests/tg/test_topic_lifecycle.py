@@ -4,10 +4,11 @@ import json
 import os
 import time
 import unittest
+import unittest.mock
 
 import hook
 import monitor
-from bridge import config, leader, paths, router, state, waiter
+from bridge import cards, config, leader, paths, router, state, waiter
 from bridge.telegram_api import TelegramError
 from tests.tg.fakes import FakeApi, make_payload, temp_data_dir
 from tests.tg.test_router import DEAD, ME, add_session, msg, sent
@@ -943,6 +944,109 @@ class ReviewFixTests(unittest.TestCase):
         except (OSError, NotImplementedError):
             self.skipTest("creating symlinks needs a privilege on this machine")
         self.assertIsNone(transcripts.own_transcript(str(link)))
+
+
+IDLE = dict(notification_type="idle_prompt", message="Claude is waiting for your input")
+
+
+class HeldFinishedTests(unittest.TestCase):
+    """A quiet (short) turn holds its "Finished"; the idle nudge that follows,
+    which means nobody is at the terminal, sends it in place of "Still waiting"."""
+
+    def setUp(self):
+        self.enterContext(temp_data_dir())
+        self.enterContext(unittest.mock.patch.object(hook.transcripts, "background_running",
+                                                     return_value=False))
+        self.project, self.st = setup_project()
+        self.sid = start(self.st, topic=31)
+
+    def quiet_turn(self, message="done"):
+        run(make_payload("UserPromptSubmit", session_id=self.sid))
+        self.st.update_session(self.sid, turn_started_at=time.time() - 5)
+        api = run(make_payload("Stop", session_id=self.sid, last_assistant_message=message))[1]
+        self.assertEqual(methods(api), [])
+
+    def idle(self, api=None, **kw):
+        return run(make_payload("Notification", session_id=self.sid, **dict(IDLE, **kw)), api)[1]
+
+    def sends(self, api):
+        return [p for m, p in api.calls if m == "sendMessage"]
+
+    def test_idle_sends_the_held_finished_once(self):
+        self.quiet_turn("the answer")
+        api = self.idle(FakeApi(responses={"sendMessage": [{"message_id": 700}]}))
+        sent = self.sends(api)
+        self.assertEqual(len(sent), 1)
+        self.assertTrue(sent[0]["text"].startswith("✅ Finished"))
+        self.assertIn("the answer", sent[0]["text"])
+        self.assertNotIn("Still waiting", sent[0]["text"])
+        self.assertEqual(sent[0]["message_thread_id"], 31)
+        self.assertEqual(self.st.get_record("msgmap", "700"), {"session_id": self.sid})
+        self.assertIsNone(self.st.get_session(self.sid).get("held_finished"))
+        self.assertEqual(self.idle().calls, [])  # released once, then rate-limited
+
+    def test_held_finished_ignores_the_nudge_interval(self):
+        self.st.update_session(self.sid, last_nudge=time.time() - 10)
+        self.quiet_turn()
+        self.assertEqual(len(self.sends(self.idle())), 1)
+
+    def test_long_held_finished_keeps_show_more_and_options(self):
+        body = "x " * 3000 + "\n\nPick one?\n\n1. Alpha\n2. Beta"
+        self.quiet_turn(body)
+        refs = self.st.dir / "refs"
+        self.assertEqual(list(refs.glob("*")) if refs.exists() else [], [])  # not yet
+        sent = self.sends(self.idle())[0]
+        rows = sent["reply_markup"]["inline_keyboard"]
+        key, action = cards.decode_cb(rows[-1][0]["callback_data"])
+        self.assertEqual(action, "m")
+        rec = self.st.get_record("refs", key)
+        self.assertEqual(rec["type"], "finished")
+        self.assertEqual(rec["session_id"], self.sid)
+        self.assertTrue(rec["text"])
+        self.assertEqual(rec["options"], [["1", "Alpha"], ["2", "Beta"]])
+
+    def test_new_prompt_drops_the_held_finished(self):
+        self.quiet_turn("old answer")
+        run(make_payload("UserPromptSubmit", session_id=self.sid))
+        sent = self.sends(self.idle())
+        self.assertEqual(len(sent), 1)
+        self.assertTrue(sent[0]["text"].startswith("⏳ Still waiting"))
+        self.assertNotIn("old answer", sent[0]["text"])
+
+    def test_next_stop_replaces_or_clears_it(self):
+        self.quiet_turn("first")
+        self.quiet_turn("second")
+        self.assertIn("second", self.sends(self.idle())[0]["text"])
+        self.quiet_turn("third")
+        self.st.update_session(self.sid, turn_started_at=time.time() - 61)
+        api = stop(self.sid)  # sent at Stop: nothing left to hold
+        self.assertEqual(len(self.sends(api)), 1)
+        self.assertIsNone(self.st.get_session(self.sid).get("held_finished"))
+
+    def test_muted_holds_nothing_back(self):
+        self.quiet_turn()
+        self.st.update_session(self.sid, muted=True)
+        self.assertEqual(self.idle().calls, [])
+
+    def test_background_work_keeps_it_held(self):
+        self.quiet_turn("later")
+        with unittest.mock.patch.object(hook.transcripts, "background_running",
+                                        return_value=True):
+            self.assertEqual(self.idle().calls, [])
+        self.assertIsNotNone(self.st.get_session(self.sid).get("held_finished"))
+        self.assertIn("later", self.sends(self.idle())[0]["text"])
+
+    def test_other_notifications_leave_it_held(self):
+        self.quiet_turn("kept")
+        api = self.idle(notification_type="elicitation_dialog", message="?")
+        self.assertTrue(self.sends(api)[0]["text"].startswith("⏳ Still waiting"))
+        self.assertIn("kept", self.sends(self.idle())[0]["text"])
+
+    def test_bad_held_value_falls_back_to_the_nudge(self):
+        self.st.update_session(self.sid, held_finished={"text": 5})
+        sent = self.sends(self.idle())
+        self.assertTrue(sent[0]["text"].startswith("⏳ Still waiting"))
+
 
 if __name__ == "__main__":
     unittest.main()

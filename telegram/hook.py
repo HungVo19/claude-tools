@@ -441,36 +441,56 @@ def _notify(st, project, p, sid, env, proc_pair, cur_id, api_factory, t0):
         s = _write_session(st, p, sid, env, proc_pair(), None, cur_id)
     muted = s.get("muted") is True or st.project_muted()
     now = time.time()
+    held = None
     if event == "Notification":
-        if muted or st.open_cards(sid, main_only=True) or \
-                time.time() - (s.get("last_nudge") or 0) < NUDGE_INTERVAL:
+        idle = p.get("notification_type") == "idle_prompt"
+        held = _held(s) if idle else None
+        if muted or st.open_cards(sid, main_only=True) or (
+                held is None and now - (s.get("last_nudge") or 0) < NUDGE_INTERVAL):
             return
-        if p.get("notification_type") == "idle_prompt" and _background_running(s, p):
+        if idle and _background_running(s, p):
             return  # idle at the prompt, but its background agents will wake it
-        s["last_nudge"] = now
-        st.update_session(sid, last_nudge=now)
-        msg = p.get("message")
-        text = cards.truncate(cards.redact(
-            "⏳ Still waiting — " + _label(s) + "\n"
-            + (msg if isinstance(msg, str) else "")[:cards.REDACT_INPUT_MAX]))[0]
-        markup = None
+        if held is not None:
+            # Nobody read the quiet turn's reply at the terminal: send it now, once,
+            # in place of "Still waiting" (it says more).
+            _save(st, s, last_nudge=now, held_finished=None)
+            text, markup = held["text"], held["markup"]
+            if held["rest"] or held["options"]:
+                st.put_record("refs", held["ref"], {
+                    "type": "finished", "session_id": sid, "text": held["rest"],
+                    "options": held["options"]})
+        else:
+            s["last_nudge"] = now
+            st.update_session(sid, last_nudge=now)
+            msg = p.get("message")
+            text = cards.truncate(cards.redact(
+                "⏳ Still waiting — " + _label(s) + "\n"
+                + (msg if isinstance(msg, str) else "")[:cards.REDACT_INPUT_MAX]))[0]
+            markup = None
     else:
         finished = _finished_wanted(s, project, now) and not muted
         tpath = p.get("transcript_path")
         fields = {"turn_started_at": None, "turn_had_card": False, "last_stop_at": now}
         if isinstance(tpath, str) and tpath:
             fields["transcript_path"] = tpath
-        _save(st, s, **fields)  # the turn is over
         last = p.get("last_assistant_message")
         ref = secrets.token_hex(6)
         text, markup, rest, options = cards.finished_parts(
             _label(s), last if isinstance(last, str) else "", ref)
+        options = [list(o) for o in options]
         if finished and (rest or options):  # for its buttons (pruned after a day)
             st.put_record("refs", ref, {"type": "finished", "session_id": sid, "text": rest,
-                                        "options": [list(o) for o in options]})
+                                        "options": options})
+        # A quiet turn holds its "Finished" for the idle nudge (see _held); any
+        # other Stop drops what an earlier one held.
+        fields["held_finished"] = None if finished else {
+            "text": text, "markup": markup, "ref": ref, "rest": rest, "options": options}
+        _save(st, s, **fields)  # the turn is over
     deadline = t0 + BUDGET
     api = _Budgeted(api_factory(project.bot_token), deadline)
-    if event == "Stop":
+    if held is not None:
+        _network(lambda: _send_finished(st, project, s, api, text, markup), deadline)
+    elif event == "Stop":
         def work():
             if finished:
                 _send_finished(st, project, s, api, text, markup)
@@ -483,6 +503,22 @@ def _notify(st, project, p, sid, env, proc_pair, cur_id, api_factory, t0):
         _network(work, deadline)
     else:
         _network(lambda: _send(st, project, s, api, text, markup), deadline)
+
+
+def _held(s):
+    """The "Finished" a quiet turn held back at Stop, or None when there is none or
+    it is malformed. Claude Code's idle nudge means nobody is at the terminal, so
+    the reply goes out then, rather than a bare "Still waiting"."""
+    h = s.get("held_finished")
+    if not isinstance(h, dict):
+        return None
+    text, markup, ref = h.get("text"), h.get("markup"), h.get("ref")
+    rest, options = h.get("rest"), h.get("options")
+    if not (isinstance(text, str) and text and (markup is None or isinstance(markup, dict))
+            and isinstance(ref, str) and re.fullmatch(r"[0-9a-f]{12}", ref)
+            and isinstance(rest, str) and isinstance(options, list)):
+        return None
+    return {"text": text, "markup": markup, "ref": ref, "rest": rest, "options": options}
 
 
 def _finished_wanted(s, project, now):
@@ -587,7 +623,8 @@ def main(stdin_text, env, api_factory=_default_api, proc_info=None):
             # turn (cleared by Stop) is still the same one, so keep its fields.
             if not (isinstance(s, dict) and _num(s.get("turn_started_at")) is not None):
                 st.update_session(sid, turn_started_at=time.time(), turn_had_card=False,
-                                  telegram_delivered_at=None)  # a terminal turn
+                                  telegram_delivered_at=None,  # a terminal turn
+                                  held_finished=None)  # its reply was read there
         elif event in ("PostToolUse", "PostToolUseFailure"):
             _tool_done(st, p, sid)
         elif event == "SessionEnd":
