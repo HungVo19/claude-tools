@@ -37,7 +37,7 @@ def _same_dir(a, b):
 
 def clean_env(base, config_dir, pending=None):
     env = {k: v for k, v in base.items()
-           if k.upper() not in ("CLAUDE_CONFIG_DIR", "CLAUDECODE", PENDING_ENV)
+           if k.upper() not in ("CLAUDE_CONFIG_DIR", "CLAUDECODE", "CLAUDE_PROJECT_DIR", PENDING_ENV)
            and not k.upper().startswith("CLAUDE_CODE_")}
     if config_dir is not None and not _same_dir(config_dir, Path.home() / ".claude"):
         env["CLAUDE_CONFIG_DIR"] = str(config_dir)

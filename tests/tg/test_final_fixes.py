@@ -70,7 +70,9 @@ class StateForTests(unittest.TestCase):
 
 
 class ClaudeProjectDirTests(unittest.TestCase):
-    def test_project_dir_fallback_when_not_git(self):
+    def test_project_root_ignores_claude_project_dir(self):
+        # the leader also calls project_root for other projects' transcript folders;
+        # an env-based fallback would map project B's conversations onto project H
         with tempfile.TemporaryDirectory() as tmp:
             root = os.path.realpath(tmp)
             sub = os.path.join(root, "a", "b")
@@ -79,15 +81,8 @@ class ClaudeProjectDirTests(unittest.TestCase):
                 self.skipTest("temp dir is inside a git repo")
             with mock.patch.dict(os.environ, {"CLAUDE_PROJECT_DIR": root}):
                 self.assertEqual(os.path.normcase(paths.project_root(sub)),
-                                 os.path.normcase(root.replace("\\", "/")))
-                self.assertEqual(paths.project_root_checked(sub)[1], True)
-            other = os.path.join(root, "a")
-            with mock.patch.dict(os.environ, {"CLAUDE_PROJECT_DIR": sub}):  # cwd outside it
-                self.assertEqual(os.path.normcase(paths.project_root(other)),
-                                 os.path.normcase(other.replace("\\", "/")))
-            with mock.patch.dict(os.environ, {"CLAUDE_PROJECT_DIR": root + "x"}):  # a prefix, not a parent
-                self.assertEqual(os.path.normcase(paths.project_root(sub)),
                                  os.path.normcase(sub.replace("\\", "/")))
+                self.assertEqual(paths.project_root_checked(sub)[1], True)
 
 
 def _flaky(n_fail, calls):

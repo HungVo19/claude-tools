@@ -37,29 +37,13 @@ def project_root_checked(cwd: str):
         sure = "not a git repository" in (r.stderr or "").lower()
     except Exception:
         sure = False
-    if sure:
-        pd = _project_dir_containing(cwd)
-        if pd is not None:
-            return pd, True
     return _normalise(cwd), sure
 
 
-def _project_dir_containing(cwd: str):
-    """CLAUDE_PROJECT_DIR (set by Claude Code for hooks and monitors), normalised,
-    when it is cwd or one of its parents; else None."""
-    pd = os.environ.get("CLAUDE_PROJECT_DIR")
-    if not pd:
-        return None
-    pd, c = _normalise(pd).rstrip("/"), _normalise(cwd).rstrip("/")
-    if not pd:
-        return None
-    a, b = (os.path.normcase(x).replace("\\", "/") for x in (pd, c))
-    return pd if b == a or b.startswith(a + "/") else None
-
-
 def project_root(cwd: str) -> str:
-    """Main repo root for any folder or worktree of a git repo. Outside git:
-    CLAUDE_PROJECT_DIR when cwd is inside it, else cwd itself."""
+    """Main repo root for any folder or worktree of a git repo; outside git, cwd itself.
+    Depends only on cwd (never on environment), because the leader also calls it
+    for other projects' transcript folders."""
     return project_root_checked(cwd)[0]
 
 

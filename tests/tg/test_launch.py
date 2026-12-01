@@ -26,12 +26,12 @@ def write_job(d, **over):
 class CleanEnvTests(unittest.TestCase):
     BASE = {"PATH": "x", "CLAUDE_CONFIG_DIR": "C:/old", "CLAUDECODE": "1",
             "CLAUDE_CODE_ENTRYPOINT": "cli", "CLAUDE_CODE_SSE_PORT": "1",
-            "CLAUDE_PROJECT_DIR_X": "keep"}
+            "CLAUDE_PROJECT_DIR": "D:/other", "CLAUDE_PROJECT_DIR_X": "keep"}
 
     def test_clean_env_strips_and_sets(self):
         env = launch.clean_env(dict(self.BASE), "D:/acct2")
         self.assertEqual(env["CLAUDE_CONFIG_DIR"], "D:/acct2")
-        for k in ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SSE_PORT"):
+        for k in ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SSE_PORT", "CLAUDE_PROJECT_DIR"):
             self.assertNotIn(k, env)
         self.assertEqual(env["PATH"], "x")
         self.assertEqual(env["CLAUDE_PROJECT_DIR_X"], "keep")
